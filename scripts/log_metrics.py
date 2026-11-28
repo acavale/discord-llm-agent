@@ -36,6 +36,9 @@ _PATTERNS: list[tuple[str, tuple[str, ...]]] = [
     ("guard_regenerations", ("greeting repeated skeleton",)),
     ("guard_skips", ("greeting retry repeated skeleton",)),
     ("guard_skips", ("greeting retry unusable",)),
+    ("post_guard_regenerations", (" post repeated skeleton",)),
+    ("post_guard_skips", (" post retry repeated skeleton",)),
+    ("post_guard_skips", (" post retry unusable",)),
     ("logins", ("Logged in as",)),
 ]
 
@@ -110,7 +113,8 @@ def main(argv: list[str]) -> int:
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     days = analyze_log(lines)
     metrics = ["llm_timeouts", "cap_hits", "llm_failures_other", "web_search_failures",
-               "guard_regenerations", "guard_skips", "logins", "tracebacks",
+               "guard_regenerations", "guard_skips", "post_guard_regenerations",
+               "post_guard_skips", "logins", "tracebacks",
                "llm_calls", "llm_wall_avg_s", "llm_prompt_tokens_avg",
                "prompt_parts", "sys_chars_avg", "memory_chars_avg", "chatter_chars_avg"]
     print(f"{'day':<12}" + "".join(f"{m:>22}" for m in metrics))

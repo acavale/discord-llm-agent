@@ -860,6 +860,25 @@ async def main() -> int:
     assert greeting_skeleton("carol just came online", set()) == "carol just came online"
     print("greeting_skeleton OK")
 
+    # post_skeletons: the per-schedule skeleton store round-trips, caps each list at 16 on
+    # save and load, keeps types separate, and a corrupt or wrong-shaped file loads as empty.
+    import json as _json
+
+    from discord_agent.discord_app import DiscordAgent as _DA
+    _sp = Path(tempfile.mkdtemp()) / "post_skeletons.json"
+    _store = {"news": [f"frame {i} opens the post" for i in range(20)],
+              "riddle": ["one riddle frame here"]}
+    _DA._save_post_skeletons(_sp, _store)
+    _back = _DA._load_post_skeletons(_sp)
+    assert len(_back["news"]) == 16 and _back["news"][0] == "frame 4 opens the post", _back
+    assert _back["riddle"] == ["one riddle frame here"], _back
+    _sp.write_text("{not json", encoding="utf-8")
+    assert _DA._load_post_skeletons(_sp) == {}
+    _sp.write_text(_json.dumps(["a", "list"]), encoding="utf-8")
+    assert _DA._load_post_skeletons(_sp) == {}
+    assert _DA._load_post_skeletons(_sp.with_name("missing.json")) == {}
+    print("post_skeletons OK")
+
     # messages: archive ingest is idempotent and skips bad lines; FTS search honors channel scope,
     # blank queries and empty scopes return nothing, stats count distinct users, recent chatter
     # excludes the bot's own rows, and a live log line is searchable.
@@ -1249,6 +1268,14 @@ async def main() -> int:
     assert _d3 == {"llm_calls": 2, "llm_wall_avg_s": 15.0, "llm_prompt_tokens_avg": 2000,
                    "prompt_parts": 2, "sys_chars_avg": 5000, "memory_chars_avg": 1500,
                    "chatter_chars_avg": 600}, _d3
+    _pdays = _lm.analyze_log([
+        _ll("2026-01-04 09:00:00,000", "schedule daily news digest post repeated skeleton 'x'; regenerating once"),
+        _ll("2026-01-04 09:05:00,000", "schedule daily news digest post retry repeated skeleton 'x'; skipping the post"),
+        _ll("2026-01-04 09:06:00,000", "schedule riddle_time post retry unusable; skipping the post"),
+        _ll("2026-01-04 09:07:00,000", "schedule activity_monitor greeting repeated skeleton 'x'; regenerating once"),
+    ])
+    assert _pdays["2026-01-04"] == {"post_guard_regenerations": 1, "post_guard_skips": 2,
+                                    "guard_regenerations": 1}, _pdays["2026-01-04"]
     print("log_metrics OK")
 
     print(f"config: debounce={c.debounce_secs_default if hasattr(c,'debounce_secs_default') else cfg.get('chime_in','debounce_seconds',default='?')}"

@@ -157,6 +157,12 @@ class DiscordAgent(discord.Client):
         # the permanent bans: regenerate once, then drop the post.
         self._greet_skeleton_path = self.store.root / "greet_skeletons.json"
         self._greet_skeletons: list[str] = self._load_greet_skeletons()
+        # Same skeleton guard for the other scheduled posts, keyed by schedule id: the greeting
+        # guard proved the mechanism, and the time-based posts (news, riddles, bits) had no
+        # structural variety check at all, only the prompt. Separate file so the greeting
+        # measurement series stays untouched.
+        self._post_skeleton_path = self.store.root / "post_skeletons.json"
+        self._post_skeletons: dict[str, list[str]] = self._load_post_skeletons(self._post_skeleton_path)
         _w = cfg.get("context", "message_count_weights", default=None) or [0.5, 0.35, 0.15]
         _w = [float(x) for x in _w][:3]
         while len(_w) < 3:
@@ -642,6 +648,29 @@ class DiscordAgent(discord.Client):
         except Exception as exc:
             logger.error("greet skeleton save failed: %s", exc)
 
+    @staticmethod
+    def _load_post_skeletons(path) -> dict[str, list[str]]:
+        try:
+            if not path.exists():
+                return {}
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return {}
+            return {str(k): [str(s) for s in v if str(s).strip()][-16:]
+                    for k, v in raw.items() if isinstance(v, list)}
+        except Exception as exc:
+            logger.error("post skeleton load failed: %s", exc)
+            return {}
+
+    @staticmethod
+    def _save_post_skeletons(path, store: dict[str, list[str]]) -> None:
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({k: v[-16:] for k, v in store.items()}), encoding="utf-8")
+            tmp.replace(path)
+        except Exception as exc:
+            logger.error("post skeleton save failed: %s", exc)
+
     def _greet_drop_tokens(self, match: dict) -> set[str]:
         """Name tokens of the greeted user, plus their alias group, stripped before skeletonizing
         so the same frame aimed at different people still collides."""
@@ -651,17 +680,17 @@ class DiscordAgent(discord.Client):
                 toks |= group
         return toks
 
-    async def _enforce_greeting_variety(self, channel, sch: dict, instruction: str, text: str,
-                                        match: dict, force_search: bool) -> str:
-        """Enforce the greeting-variety rule the prompt alone could not hold: if this presence
-        post's skeleton matches one of the last 16 greetings actually sent, regenerate once with
-        the repeated frame named; if the retry repeats a skeleton too, drop the post. Silence
-        beats a seventeenth copy of the same greeting. Returns the text to send, or "" to drop."""
-        drop = self._greet_drop_tokens(match)
+    async def _enforce_skeleton_variety(self, label: str, store: list[str], save,
+                                        drop: set[str], channel, sch: dict, instruction: str,
+                                        text: str, force_search: bool) -> str:
+        """The skeleton guard, shared by every scheduled post type: if this post's skeleton
+        matches one of the last 16 actually sent in its store, regenerate once with the repeated
+        frame named; if the retry repeats a skeleton too, drop the post. Silence beats another
+        copy of the same opening. Returns the text to send, or "" to drop."""
         skel = greeting_skeleton(text, drop)
-        if len(skel.split()) >= 4 and skel in self._greet_skeletons:
-            logger.info("schedule %s greeting repeated skeleton %r; regenerating once",
-                        sch.get("id"), skel)
+        if len(skel.split()) >= 4 and skel in store:
+            logger.info("schedule %s %s repeated skeleton %r; regenerating once",
+                        sch.get("id"), label, skel)
             retry = await self._run_for_channel(
                 channel,
                 instruction + (f"\n\nYour draft opened with a frame you have already used: "
@@ -669,18 +698,38 @@ class DiscordAgent(discord.Client):
                                f"words, different shape, no version of that opening."),
                 force_search=force_search)
             if not retry or self._violates_ban(retry):
-                logger.info("schedule %s greeting retry unusable; skipping the post", sch.get("id"))
+                logger.info("schedule %s %s retry unusable; skipping the post",
+                            sch.get("id"), label)
                 return ""
             skel2 = greeting_skeleton(retry, drop)
-            if len(skel2.split()) >= 4 and skel2 in self._greet_skeletons:
-                logger.info("schedule %s greeting retry repeated skeleton %r; skipping the post",
-                            sch.get("id"), skel2)
+            if len(skel2.split()) >= 4 and skel2 in store:
+                logger.info("schedule %s %s retry repeated skeleton %r; skipping the post",
+                            sch.get("id"), label, skel2)
                 return ""
             text, skel = retry, skel2
         if len(skel.split()) >= 4:
-            self._greet_skeletons.append(skel)
-            self._save_greet_skeletons()
+            store.append(skel)
+            save()
         return text
+
+    async def _enforce_greeting_variety(self, channel, sch: dict, instruction: str, text: str,
+                                        match: dict, force_search: bool) -> str:
+        """The greeting instance of the skeleton guard, against the greeting store the nightly
+        repetition measurement reads. Log lines keep their exact historical wording."""
+        return await self._enforce_skeleton_variety(
+            "greeting", self._greet_skeletons, self._save_greet_skeletons,
+            self._greet_drop_tokens(match), channel, sch, instruction, text, force_search)
+
+    async def _enforce_post_variety(self, channel, sch: dict, instruction: str, text: str,
+                                    force_search: bool) -> str:
+        """The skeleton guard for time-based scheduled posts (news, riddles, bits), keyed by
+        schedule id so each format is checked against its own recent openings."""
+        kind = str(sch.get("id") or "scheduled")
+        store = self._post_skeletons.setdefault(kind, [])
+        return await self._enforce_skeleton_variety(
+            "post", store,
+            lambda: self._save_post_skeletons(self._post_skeleton_path, self._post_skeletons),
+            set(), channel, sch, instruction, text, force_search)
 
     def _echoes_human(self, cid: str, text: str) -> bool:
         """True if the reply parrots a recent human line back verbatim.
@@ -933,6 +982,11 @@ class DiscordAgent(discord.Client):
         if match:
             text = await self._enforce_greeting_variety(channel, sch, instruction, text, match,
                                                         force_search)
+            if not text:
+                return
+        else:
+            text = await self._enforce_post_variety(channel, sch, instruction, text,
+                                                    force_search)
             if not text:
                 return
         cid = str(channel.id)
