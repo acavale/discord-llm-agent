@@ -1207,6 +1207,14 @@ async def main() -> int:
     _parts2: dict = {}
     _bsp("P {memory} Q {quirks} on {date} at {time}", "MEM", "QUIRK", "chan", "", parts_out=_parts2)
     assert _parts2["chatter_chars"] == 0 and _parts2["memory_chars"] == len("MEM"), _parts2
+    # prefix-cache stability: with a placeholder-free template, the volatile time statement
+    # appears exactly once, at the very end of the prompt, after every stable block
+    import datetime as _dt
+    _stable = _bsp("P {memory} Q {quirks}", "MEM", "QUIRK", "chan", "")
+    _now_str = _dt.datetime.now().strftime("%I:%M %p")
+    assert _stable.count(_now_str) == 1, _stable
+    assert _stable.rindex("Right now it is") > _stable.index("PRIORITY"), _stable
+    assert _stable.index(_now_str) > _stable.index("Stay in character"), _stable
     print("prompt_parts OK")
 
     # log_metrics: per-day counts of the failure lines the sessions watch

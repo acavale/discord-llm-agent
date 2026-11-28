@@ -121,11 +121,6 @@ def build_system_prompt(
         time=now.strftime("%I:%M %p"),
     )
     base = prompt + f"\n\nYou are currently in #{channel_name}."
-    base += (
-        f"\n\nRight now it is {now.strftime('%A')} {_part_of_day(now)}, {now.strftime('%I:%M %p')}. Greet and"
-        f" reference the time accordingly -- never say 'good morning' in the afternoon/evening, and never name"
-        f" a different day of the week than {now.strftime('%A')}."
-    )
     chatter_block = ""
     if chatter:
         lines = "\n".join(f"{u}: {c[:160]}" for u, c in chatter)
@@ -148,6 +143,17 @@ def build_system_prompt(
         " who's online) is background you may draw on only when it serves that reply."
     )
     result = base + _STABILITY_GUARD
+    # The current date/time goes LAST, after every stable block. The local model caches the
+    # longest prompt prefix it has seen before, and prefill of the uncached remainder is the
+    # bot's latency floor (~17 tokens/s): a volatile string mid-prompt makes everything after
+    # it uncacheable, so the time statement lives at the very end where its changing every
+    # minute costs nothing. The persona template's own {date}/{time} line was removed from
+    # the production config for the same reason; this block carries that information now.
+    result += (
+        f"\n\nRight now it is {now.strftime('%A')} {_part_of_day(now)}, {now.strftime('%I:%M %p')} on"
+        f" {now.strftime('%B %d, %Y')}. Greet and reference the time accordingly -- never say 'good morning'"
+        f" in the afternoon/evening, and never name a different day of the week than {now.strftime('%A')}."
+    )
     if parts_out is not None:
         # Char sizes of the prompt's variable parts, so sessions can see which block makes
         # production prompts large (prefill cost is the bot's latency floor) instead of guessing.
