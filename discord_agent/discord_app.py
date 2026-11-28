@@ -163,6 +163,11 @@ class DiscordAgent(discord.Client):
         # measurement series stays untouched.
         self._post_skeleton_path = self.store.root / "post_skeletons.json"
         self._post_skeletons: dict[str, list[str]] = self._load_post_skeletons(self._post_skeleton_path)
+        # The most recent riddle post and the answer captured when it was posted, so the
+        # next-day reveal schedule answers the riddle that was actually asked instead of
+        # reconstructing (or inventing) one from chat context.
+        self._riddle_state_path = self.store.root / "riddle_state.json"
+        self._riddle_state: dict | None = self._load_riddle_state(self._riddle_state_path)
         _w = cfg.get("context", "message_count_weights", default=None) or [0.5, 0.35, 0.15]
         _w = [float(x) for x in _w][:3]
         while len(_w) < 3:
@@ -671,6 +676,68 @@ class DiscordAgent(discord.Client):
         except Exception as exc:
             logger.error("post skeleton save failed: %s", exc)
 
+    @staticmethod
+    def _load_riddle_state(path) -> dict | None:
+        try:
+            if not path.exists():
+                return None
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not raw.get("riddle"):
+                return None
+            return {"date": str(raw.get("date", "")), "riddle": str(raw["riddle"])[:600],
+                    "answer": str(raw.get("answer", ""))[:200]}
+        except Exception as exc:
+            logger.error("riddle state load failed: %s", exc)
+            return None
+
+    @staticmethod
+    def _save_riddle_state(path, state: dict | None) -> None:
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state), encoding="utf-8")
+            tmp.replace(path)
+        except Exception as exc:
+            logger.error("riddle state save failed: %s", exc)
+
+    @staticmethod
+    def _riddle_reveal_block(state: dict | None) -> str:
+        """The ground-truth block appended to the riddle-answer schedule's instruction: the
+        riddle that was actually posted and the answer recorded at post time. Empty when no
+        riddle is outstanding, leaving the schedule on its old behavior."""
+        if not state or not state.get("riddle"):
+            return ""
+        block = ("\n\nGround truth for this post -- the riddle you actually posted most "
+                 f"recently was:\n\"{state['riddle']}\"\n")
+        if state.get("answer"):
+            block += (f"Its answer, recorded when you posted it: {state['answer']}. Reveal THIS "
+                      "riddle and THIS answer; do not substitute a different riddle.")
+        else:
+            block += "Reveal the answer to THIS riddle; do not substitute a different one."
+        return block
+
+    async def _capture_riddle_answer(self, text: str) -> None:
+        """Persist a just-posted riddle and its answer. The model that wrote the riddle states
+        the answer in one short line; if that call fails, the riddle is stored without an
+        answer and the reveal still names the right riddle."""
+        answer = ""
+        try:
+            res = await asyncio.to_thread(
+                self.llm.complete,
+                [{"role": "user", "content": (
+                    "Here is a riddle you just posted:\n\n" + text[:1200] +
+                    "\n\nState the answer to this riddle in one short line. "
+                    "Only the answer, no explanation.")}],
+                None)
+            lines = (res.get("content") or "").strip().splitlines()
+            answer = lines[0].strip()[:200] if lines else ""
+        except Exception:  # noqa: BLE001
+            logger.exception("riddle answer capture failed; storing the riddle without an answer")
+        self._riddle_state = {"date": time.strftime("%Y-%m-%d"), "riddle": text[:600],
+                              "answer": answer}
+        self._save_riddle_state(self._riddle_state_path, self._riddle_state)
+        logger.info("riddle state stored for %s (answer captured: %s)",
+                    self._riddle_state["date"], bool(answer))
+
     def _greet_drop_tokens(self, match: dict) -> set[str]:
         """Name tokens of the greeted user, plus their alias group, stripped before skeletonizing
         so the same frame aimed at different people still collides."""
@@ -958,6 +1025,8 @@ class DiscordAgent(discord.Client):
                 instruction += ("\n\nYou ALREADY posted these here recently. Do NOT repeat them or the same "
                                 "kind of line/joke -- especially not another lurking / no-game roast. Take a "
                                 "genuinely different angle:\n" + "\n".join(f"- {m}" for m in recent_bot))
+        if str(sch.get("id") or "") == "riddle_time_answer":
+            instruction += self._riddle_reveal_block(self._riddle_state)
         force_search = bool(sch.get("force_search", False))
         if self.chain_enabled and self._schedule_wants_chain(sch):
             await self._chain_for_channel(channel, instruction, force_search=force_search)
@@ -994,6 +1063,12 @@ class DiscordAgent(discord.Client):
         self.transcripts.add(cid, Entry(user="agent", content=clean, is_bot=True))
         if self.cfg.get("archive", "enabled", default=True):
             await asyncio.to_thread(self.msgstore.log, self.guild_id, cid, "agent", "agent", clean, "text", True)
+        _sid = str(sch.get("id") or "")
+        if _sid == "riddle_time":
+            await self._capture_riddle_answer(clean)
+        elif _sid == "riddle_time_answer" and self._riddle_state is not None:
+            self._riddle_state = None
+            self._save_riddle_state(self._riddle_state_path, None)
 
     async def _dm_allowed(self, message) -> bool:
         """DMs are answered for the owner and for members of the bot's server; anyone else is ignored."""

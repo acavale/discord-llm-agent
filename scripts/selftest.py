@@ -879,6 +879,27 @@ async def main() -> int:
     assert _DA._load_post_skeletons(_sp.with_name("missing.json")) == {}
     print("post_skeletons OK")
 
+    # riddle_state: the posted riddle and its captured answer round-trip; corrupt, empty and
+    # cleared states load as None; the reveal block names the stored riddle and answer, and is
+    # empty when nothing is outstanding.
+    _rp = Path(tempfile.mkdtemp()) / "riddle_state.json"
+    _rst = {"date": "2026-01-01", "riddle": "What has keys but cannot open a lock?",
+            "answer": "A piano."}
+    _DA._save_riddle_state(_rp, _rst)
+    assert _DA._load_riddle_state(_rp) == _rst
+    _DA._save_riddle_state(_rp, None)
+    assert _DA._load_riddle_state(_rp) is None
+    _rp.write_text("{nope", encoding="utf-8")
+    assert _DA._load_riddle_state(_rp) is None
+    _rp.write_text(_json.dumps({"answer": "orphan"}), encoding="utf-8")
+    assert _DA._load_riddle_state(_rp) is None
+    _blk = _DA._riddle_reveal_block(_rst)
+    assert "What has keys" in _blk and "A piano." in _blk and "do not substitute" in _blk, _blk
+    _blk2 = _DA._riddle_reveal_block({"riddle": "R?", "answer": ""})
+    assert "R?" in _blk2 and "recorded when you posted it" not in _blk2, _blk2
+    assert _DA._riddle_reveal_block(None) == "" and _DA._riddle_reveal_block({}) == ""
+    print("riddle_state OK")
+
     # messages: archive ingest is idempotent and skips bad lines; FTS search honors channel scope,
     # blank queries and empty scopes return nothing, stats count distinct users, recent chatter
     # excludes the bot's own rows, and a live log line is searchable.
