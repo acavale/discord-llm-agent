@@ -920,6 +920,27 @@ async def main() -> int:
     assert _DA._news_steer_block([]) == ""
     print("news_topics OK")
 
+    # news_format: the digest format history round-trips (unknown ids dropped, corrupt loads
+    # empty); the pick is least-recently-used, cycling through every format before repeating;
+    # each format's block carries its directive and an unknown id yields no block.
+    _fp = Path(tempfile.mkdtemp()) / "news_format.json"
+    _DA._save_news_format_history(_fp, ["newspaper", "bullets"])
+    assert _DA._load_news_format_history(_fp) == ["newspaper", "bullets"]
+    _fp.write_text("{nope", encoding="utf-8")
+    assert _DA._load_news_format_history(_fp) == []
+    _fp.write_text(_json.dumps({"history": ["bogus", "bullets"]}), encoding="utf-8")
+    assert _DA._load_news_format_history(_fp) == ["bullets"]
+    assert _DA._pick_news_format([]) == "newspaper"
+    assert _DA._pick_news_format(["newspaper"]) == "bullets"
+    assert _DA._pick_news_format(["newspaper", "bullets"]) == "deep_dive"
+    _cyc = ["newspaper", "bullets", "deep_dive", "by_theme"]
+    assert _DA._pick_news_format(_cyc) == "newspaper"
+    assert _DA._pick_news_format(_cyc + ["newspaper"]) == "bullets"
+    assert "newspaper-style" in _DA._news_format_block("newspaper")
+    assert "rapid briefing" in _DA._news_format_block("bullets")
+    assert _DA._news_format_block("bogus") == ""
+    print("news_format OK")
+
     # messages: archive ingest is idempotent and skips bad lines; FTS search honors channel scope,
     # blank queries and empty scopes return nothing, stats count distinct users, recent chatter
     # excludes the bot's own rows, and a live log line is searchable.

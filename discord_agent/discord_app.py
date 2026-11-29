@@ -36,6 +36,23 @@ _MSG_SEP_RE = re.compile(r"(?<=\s)[-\u2013\u2014]{3,}(?=\s)|^[-\u2013\u2014]{3,}
 
 _CONTROL_TOKEN_RE = re.compile(r"<\|.*?\|>")
 
+# Rotating formats for the daily news digest, picked least-recently-used so the digest does not
+# arrive in the same shape every day. Each directive is appended to the digest's instruction.
+_NEWS_FORMATS = [
+    ("newspaper",
+     "Format for today: a clean newspaper-style digest, short paragraphs, most important "
+     "story first."),
+    ("bullets",
+     "Format for today: a rapid briefing. Each story gets one bold one-line headline and at "
+     "most two sentences under it."),
+    ("deep_dive",
+     "Format for today: lead with the single biggest story and cover it in depth (background, "
+     "why it matters, what happens next), then one line each for the other stories."),
+    ("by_theme",
+     "Format for today: group the stories by theme (politics, money, world, everything else) "
+     "with a short header line per group."),
+]
+
 # Words too common to be worth banning as part of a phrase (a rut is "the vibe", not "of the").
 _PHRASE_STOPWORDS = {
     "the", "a", "an", "and", "or", "but", "you", "your", "i", "im", "its", "it", "is", "was", "to", "of",
@@ -172,6 +189,10 @@ class DiscordAgent(discord.Client):
         # next digest can be steered away from re-leading with the same stories.
         self._news_topics_path = self.store.root / "news_topics.json"
         self._news_topics: list[str] = self._load_news_topics(self._news_topics_path)
+        # Which digest formats ran recently, so the next one picks the least-recently-used.
+        self._news_format_path = self.store.root / "news_format.json"
+        self._news_format_history: list[str] = self._load_news_format_history(self._news_format_path)
+        self._pending_news_format: str | None = None
         _w = cfg.get("context", "message_count_weights", default=None) or [0.5, 0.35, 0.15]
         _w = [float(x) for x in _w][:3]
         while len(_w) < 3:
@@ -810,6 +831,45 @@ class DiscordAgent(discord.Client):
         self._save_news_topics(self._news_topics_path, self._news_topics)
         logger.info("news topics stored (%d in memory)", len(self._news_topics))
 
+    @staticmethod
+    def _load_news_format_history(path) -> list[str]:
+        try:
+            if not path.exists():
+                return []
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("history"), list):
+                return []
+            known = {fid for fid, _ in _NEWS_FORMATS}
+            return [str(t) for t in raw["history"] if str(t) in known][-12:]
+        except Exception as exc:
+            logger.error("news format load failed: %s", exc)
+            return []
+
+    @staticmethod
+    def _save_news_format_history(path, history: list[str]) -> None:
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"history": history}), encoding="utf-8")
+            tmp.replace(path)
+        except Exception as exc:
+            logger.error("news format save failed: %s", exc)
+
+    @staticmethod
+    def _pick_news_format(history: list[str]) -> str:
+        """Least-recently-used format id: a format never used wins first, ties break in
+        _NEWS_FORMATS order, so the rotation cycles through every format before repeating."""
+        def last_used(fid: str) -> int:
+            for i in range(len(history) - 1, -1, -1):
+                if history[i] == fid:
+                    return i
+            return -1
+        return min((fid for fid, _ in _NEWS_FORMATS), key=last_used)
+
+    @staticmethod
+    def _news_format_block(format_id: str) -> str:
+        directive = dict(_NEWS_FORMATS).get(format_id, "")
+        return ("\n\n" + directive) if directive else ""
+
     def _greet_drop_tokens(self, match: dict) -> set[str]:
         """Name tokens of the greeted user, plus their alias group, stripped before skeletonizing
         so the same frame aimed at different people still collides."""
@@ -1101,6 +1161,8 @@ class DiscordAgent(discord.Client):
             instruction += self._riddle_reveal_block(self._riddle_state)
         if str(sch.get("id") or "") == "daily news digest":
             instruction += self._news_steer_block(self._news_topics)
+            self._pending_news_format = self._pick_news_format(self._news_format_history)
+            instruction += self._news_format_block(self._pending_news_format)
         force_search = bool(sch.get("force_search", False))
         if self.chain_enabled and self._schedule_wants_chain(sch):
             await self._chain_for_channel(channel, instruction, force_search=force_search)
@@ -1142,6 +1204,13 @@ class DiscordAgent(discord.Client):
             await self._capture_riddle_answer(clean)
         elif _sid == "daily news digest":
             await self._capture_news_topics(clean)
+            if self._pending_news_format:
+                self._news_format_history = (
+                    self._news_format_history + [self._pending_news_format])[-12:]
+                self._save_news_format_history(self._news_format_path,
+                                               self._news_format_history)
+                logger.info("news format used: %s", self._pending_news_format)
+                self._pending_news_format = None
         elif _sid == "riddle_time_answer" and self._riddle_state is not None:
             self._riddle_state = None
             self._save_riddle_state(self._riddle_state_path, None)
