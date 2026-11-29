@@ -168,6 +168,10 @@ class DiscordAgent(discord.Client):
         # reconstructing (or inventing) one from chat context.
         self._riddle_state_path = self.store.root / "riddle_state.json"
         self._riddle_state: dict | None = self._load_riddle_state(self._riddle_state_path)
+        # Topics of the most recent news digests, captured when each digest was posted, so the
+        # next digest can be steered away from re-leading with the same stories.
+        self._news_topics_path = self.store.root / "news_topics.json"
+        self._news_topics: list[str] = self._load_news_topics(self._news_topics_path)
         _w = cfg.get("context", "message_count_weights", default=None) or [0.5, 0.35, 0.15]
         _w = [float(x) for x in _w][:3]
         while len(_w) < 3:
@@ -738,6 +742,74 @@ class DiscordAgent(discord.Client):
         logger.info("riddle state stored for %s (answer captured: %s)",
                     self._riddle_state["date"], bool(answer))
 
+    @staticmethod
+    def _load_news_topics(path) -> list[str]:
+        try:
+            if not path.exists():
+                return []
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("topics"), list):
+                return []
+            return [str(t)[:60] for t in raw["topics"] if str(t).strip()][-20:]
+        except Exception as exc:
+            logger.error("news topics load failed: %s", exc)
+            return []
+
+    @staticmethod
+    def _save_news_topics(path, topics: list[str]) -> None:
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"topics": topics}), encoding="utf-8")
+            tmp.replace(path)
+        except Exception as exc:
+            logger.error("news topics save failed: %s", exc)
+
+    @staticmethod
+    def _merge_news_topics(existing: list[str], new: list[str]) -> list[str]:
+        """Rolling topic memory: new topics appended, exact repeats (case-insensitive) dropped,
+        the whole list capped at the most recent 20."""
+        seen = {t.lower() for t in existing}
+        merged = list(existing)
+        for t in new:
+            t = t.strip()
+            if t and t.lower() not in seen:
+                seen.add(t.lower())
+                merged.append(t[:60])
+        return merged[-20:]
+
+    @staticmethod
+    def _news_steer_block(topics: list[str]) -> str:
+        """The steer appended to the news digest's instruction: the topics recent digests
+        already led with. Empty until the first digest has been captured."""
+        if not topics:
+            return ""
+        return ("\n\nYour recent digests already covered these topics -- do not lead with them "
+                "again today unless there is a major new development: " + "; ".join(topics) + ".")
+
+    async def _capture_news_topics(self, text: str) -> None:
+        """Persist the topics of a just-posted news digest. The model that wrote the digest
+        lists its main topics in short phrases; if that call fails, nothing is stored and the
+        next digest runs unsteered, as before."""
+        try:
+            res = await asyncio.to_thread(
+                self.llm.complete,
+                [{"role": "user", "content": (
+                    "Here is a news digest you just posted:\n\n" + text[:2000] +
+                    "\n\nList the main topics of this digest as short phrases, one per line. "
+                    "Only the topics, no explanation.")}],
+                None)
+            lines = (res.get("content") or "").strip().splitlines()
+            topics = [re.sub(r"^[-*\d.)\s]+", "", ln).strip() for ln in lines]
+            topics = [t for t in topics if t][:6]
+        except Exception:  # noqa: BLE001
+            logger.exception("news topics capture failed; leaving topic memory unchanged")
+            return
+        if not topics:
+            return
+        self._news_topics = self._merge_news_topics(self._news_topics, topics)
+        self._save_news_topics(self._news_topics_path, self._news_topics)
+        logger.info("news topics stored (%d in memory)", len(self._news_topics))
+
     def _greet_drop_tokens(self, match: dict) -> set[str]:
         """Name tokens of the greeted user, plus their alias group, stripped before skeletonizing
         so the same frame aimed at different people still collides."""
@@ -1027,6 +1099,8 @@ class DiscordAgent(discord.Client):
                                 "genuinely different angle:\n" + "\n".join(f"- {m}" for m in recent_bot))
         if str(sch.get("id") or "") == "riddle_time_answer":
             instruction += self._riddle_reveal_block(self._riddle_state)
+        if str(sch.get("id") or "") == "daily news digest":
+            instruction += self._news_steer_block(self._news_topics)
         force_search = bool(sch.get("force_search", False))
         if self.chain_enabled and self._schedule_wants_chain(sch):
             await self._chain_for_channel(channel, instruction, force_search=force_search)
@@ -1066,6 +1140,8 @@ class DiscordAgent(discord.Client):
         _sid = str(sch.get("id") or "")
         if _sid == "riddle_time":
             await self._capture_riddle_answer(clean)
+        elif _sid == "daily news digest":
+            await self._capture_news_topics(clean)
         elif _sid == "riddle_time_answer" and self._riddle_state is not None:
             self._riddle_state = None
             self._save_riddle_state(self._riddle_state_path, None)

@@ -900,6 +900,26 @@ async def main() -> int:
     assert _DA._riddle_reveal_block(None) == "" and _DA._riddle_reveal_block({}) == ""
     print("riddle_state OK")
 
+    # news_topics: the digest topic memory round-trips; corrupt or malformed files load as
+    # empty; merging drops case-insensitive repeats and caps the memory at the newest 20; the
+    # steer block names the stored topics and is empty until the first capture.
+    _np = Path(tempfile.mkdtemp()) / "news_topics.json"
+    _DA._save_news_topics(_np, ["Senate funding bill", "Fed rates"])
+    assert _DA._load_news_topics(_np) == ["Senate funding bill", "Fed rates"]
+    _np.write_text("{nope", encoding="utf-8")
+    assert _DA._load_news_topics(_np) == []
+    _np.write_text(_json.dumps({"topics": "notalist"}), encoding="utf-8")
+    assert _DA._load_news_topics(_np) == []
+    assert _DA._load_news_topics(_np.with_name("missing.json")) == []
+    _mg = _DA._merge_news_topics(["Fed rates"], ["fed RATES", "Winter storm", ""])
+    assert _mg == ["Fed rates", "Winter storm"], _mg
+    _big = _DA._merge_news_topics([f"t{i}" for i in range(18)], ["n1", "n2", "n3", "n4"])
+    assert len(_big) == 20 and _big[-1] == "n4" and _big[0] == "t2", _big
+    _sb = _DA._news_steer_block(["Fed rates", "Winter storm"])
+    assert "Fed rates" in _sb and "Winter storm" in _sb and "do not lead" in _sb, _sb
+    assert _DA._news_steer_block([]) == ""
+    print("news_topics OK")
+
     # messages: archive ingest is idempotent and skips bad lines; FTS search honors channel scope,
     # blank queries and empty scopes return nothing, stats count distinct users, recent chatter
     # excludes the bot's own rows, and a live log line is searchable.
