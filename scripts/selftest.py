@@ -941,6 +941,29 @@ async def main() -> int:
     assert _DA._news_format_block("bogus") == ""
     print("news_format OK")
 
+    # ambient_format: the generic id-history helpers round-trip (unknown ids dropped,
+    # corrupt loads empty); the LRU pick cycles through the ambient formats before repeating;
+    # each directive block renders and an unknown id yields no block.
+    from discord_agent import discord_app as _appmod
+    _AF = _appmod._AMBIENT_FORMATS
+    _ids = [fid for fid, _ in _AF]
+    _known = set(_ids)
+    _ap = Path(tempfile.mkdtemp()) / "ambient_format.json"
+    _DA._save_id_history(_ap, ["hot_take"])
+    assert _DA._load_id_history(_ap, _known) == ["hot_take"]
+    _ap.write_text("{nope", encoding="utf-8")
+    assert _DA._load_id_history(_ap, _known) == []
+    _ap.write_text(_json.dumps({"history": ["bogus", "hot_take"]}), encoding="utf-8")
+    assert _DA._load_id_history(_ap, _known) == ["hot_take"]
+    assert _DA._pick_lru(_ids, []) == "question_of_the_day"
+    assert _DA._pick_lru(_ids, ["question_of_the_day"]) == "gaming_history"
+    assert _DA._pick_lru(_ids, _ids) == "question_of_the_day"
+    assert _DA._pick_lru(_ids, _ids + ["question_of_the_day"]) == "gaming_history"
+    assert "would-you-rather" in _DA._format_block(_AF, "would_you_rather")
+    assert "hot take" in _DA._format_block(_AF, "hot_take")
+    assert _DA._format_block(_AF, "bogus") == ""
+    print("ambient_format OK")
+
     # messages: archive ingest is idempotent and skips bad lines; FTS search honors channel scope,
     # blank queries and empty scopes return nothing, stats count distinct users, recent chatter
     # excludes the bot's own rows, and a live log line is searchable.

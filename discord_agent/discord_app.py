@@ -53,6 +53,28 @@ _NEWS_FORMATS = [
      "with a short header line per group."),
 ]
 
+# Rotating formats for the ambient_format schedule, picked least-recently-used the same way, so
+# the server's daily ambient post is not the same kind of post every day.
+_AMBIENT_FORMATS = [
+    ("question_of_the_day",
+     "Today's ambient post is a question of the day: one genuinely fun or debatable question "
+     "anyone can answer in a line or two. Ask it like you actually want to know, not like a "
+     "survey."),
+    ("gaming_history",
+     "Today's ambient post is this day in gaming history: find something notable that "
+     "happened on this date (a release, a launch, a record, a shutdown) and post it as a "
+     "short, interesting bit. You must actually run a web search for this -- do not post a "
+     "date or event you did not find in the search results. If nothing solid turns up for "
+     "today, use the nearest date you can verify and say which date it was."),
+    ("hot_take",
+     "Today's ambient post is a hot take about gaming or tech: one take, stated like you "
+     "believe it, in a couple of sentences. Pick something people will want to argue with. "
+     "Do not hedge it."),
+    ("would_you_rather",
+     "Today's ambient post is a would-you-rather: two options, both tempting or both cursed, "
+     "gaming-flavored where it fits. A few lines at most, and make the choice genuinely hard."),
+]
+
 # Words too common to be worth banning as part of a phrase (a rut is "the vibe", not "of the").
 _PHRASE_STOPWORDS = {
     "the", "a", "an", "and", "or", "but", "you", "your", "i", "im", "its", "it", "is", "was", "to", "of",
@@ -193,6 +215,11 @@ class DiscordAgent(discord.Client):
         self._news_format_path = self.store.root / "news_format.json"
         self._news_format_history: list[str] = self._load_news_format_history(self._news_format_path)
         self._pending_news_format: str | None = None
+        # Same rotation for the ambient_format schedule's post kinds.
+        self._ambient_format_path = self.store.root / "ambient_format.json"
+        self._ambient_format_history: list[str] = self._load_id_history(
+            self._ambient_format_path, {fid for fid, _ in _AMBIENT_FORMATS})
+        self._pending_ambient_format: str | None = None
         _w = cfg.get("context", "message_count_weights", default=None) or [0.5, 0.35, 0.15]
         _w = [float(x) for x in _w][:3]
         while len(_w) < 3:
@@ -870,6 +897,44 @@ class DiscordAgent(discord.Client):
         directive = dict(_NEWS_FORMATS).get(format_id, "")
         return ("\n\n" + directive) if directive else ""
 
+    @staticmethod
+    def _load_id_history(path, known: set[str]) -> list[str]:
+        try:
+            if not path.exists():
+                return []
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("history"), list):
+                return []
+            return [str(t) for t in raw["history"] if str(t) in known][-12:]
+        except Exception as exc:
+            logger.error("format history load failed: %s", exc)
+            return []
+
+    @staticmethod
+    def _save_id_history(path, history: list[str]) -> None:
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"history": history}), encoding="utf-8")
+            tmp.replace(path)
+        except Exception as exc:
+            logger.error("format history save failed: %s", exc)
+
+    @staticmethod
+    def _pick_lru(ids: list[str], history: list[str]) -> str:
+        """Least-recently-used id from ids: a never-used id wins first, ties break in list
+        order, so the rotation cycles through every id before repeating."""
+        def last_used(fid: str) -> int:
+            for i in range(len(history) - 1, -1, -1):
+                if history[i] == fid:
+                    return i
+            return -1
+        return min(ids, key=last_used)
+
+    @staticmethod
+    def _format_block(formats: list, format_id: str) -> str:
+        directive = dict(formats).get(format_id, "")
+        return ("\n\n" + directive) if directive else ""
+
     def _greet_drop_tokens(self, match: dict) -> set[str]:
         """Name tokens of the greeted user, plus their alias group, stripped before skeletonizing
         so the same frame aimed at different people still collides."""
@@ -1163,6 +1228,10 @@ class DiscordAgent(discord.Client):
             instruction += self._news_steer_block(self._news_topics)
             self._pending_news_format = self._pick_news_format(self._news_format_history)
             instruction += self._news_format_block(self._pending_news_format)
+        if str(sch.get("id") or "") == "ambient_format":
+            self._pending_ambient_format = self._pick_lru(
+                [fid for fid, _ in _AMBIENT_FORMATS], self._ambient_format_history)
+            instruction += self._format_block(_AMBIENT_FORMATS, self._pending_ambient_format)
         force_search = bool(sch.get("force_search", False))
         if self.chain_enabled and self._schedule_wants_chain(sch):
             await self._chain_for_channel(channel, instruction, force_search=force_search)
@@ -1211,6 +1280,12 @@ class DiscordAgent(discord.Client):
                                                self._news_format_history)
                 logger.info("news format used: %s", self._pending_news_format)
                 self._pending_news_format = None
+        elif _sid == "ambient_format" and self._pending_ambient_format:
+            self._ambient_format_history = (
+                self._ambient_format_history + [self._pending_ambient_format])[-12:]
+            self._save_id_history(self._ambient_format_path, self._ambient_format_history)
+            logger.info("ambient format used: %s", self._pending_ambient_format)
+            self._pending_ambient_format = None
         elif _sid == "riddle_time_answer" and self._riddle_state is not None:
             self._riddle_state = None
             self._save_riddle_state(self._riddle_state_path, None)
