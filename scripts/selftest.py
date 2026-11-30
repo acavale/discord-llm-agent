@@ -964,6 +964,13 @@ async def main() -> int:
     assert _DA._format_block(_AF, "bogus") == ""
     print("ambient_format OK")
 
+    # poll_time: the directive appended to the poll schedule names the create_poll tool, the
+    # option bounds, and the one-line follow-up rule.
+    _PD = _appmod._POLL_DIRECTIVE
+    assert "create_poll" in _PD and "2-4 short options" in _PD, _PD
+    assert "Do not write the question" in _PD, _PD
+    print("poll_directive OK")
+
     # messages: archive ingest is idempotent and skips bad lines; FTS search honors channel scope,
     # blank queries and empty scopes return nothing, stats count distinct users, recent chatter
     # excludes the bot's own rows, and a live log line is searchable.

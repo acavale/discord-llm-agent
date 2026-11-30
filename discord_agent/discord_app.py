@@ -75,6 +75,16 @@ _AMBIENT_FORMATS = [
      "gaming-flavored where it fits. A few lines at most, and make the choice genuinely hard."),
 ]
 
+# Directive appended to the poll_time schedule's instruction: the post is a native Discord
+# poll via the create_poll tool, not a text question.
+_POLL_DIRECTIVE = (
+    "For this post, run a server poll: pick a fun this-or-that question the server would "
+    "actually vote on (gaming, food, tech, petty debates), then call the create_poll tool "
+    "with the question, 2-4 short options, and a 24-hour duration. After the poll is posted, "
+    "keep your message to one short line pointing at it. Do not write the question and "
+    "options out as plain text -- the poll itself carries them."
+)
+
 # Words too common to be worth banning as part of a phrase (a rut is "the vibe", not "of the").
 _PHRASE_STOPWORDS = {
     "the", "a", "an", "and", "or", "but", "you", "your", "i", "im", "its", "it", "is", "was", "to", "of",
@@ -1232,6 +1242,8 @@ class DiscordAgent(discord.Client):
             self._pending_ambient_format = self._pick_lru(
                 [fid for fid, _ in _AMBIENT_FORMATS], self._ambient_format_history)
             instruction += self._format_block(_AMBIENT_FORMATS, self._pending_ambient_format)
+        if str(sch.get("id") or "") == "poll_time":
+            instruction += "\n\n" + _POLL_DIRECTIVE
         force_search = bool(sch.get("force_search", False))
         if self.chain_enabled and self._schedule_wants_chain(sch):
             await self._chain_for_channel(channel, instruction, force_search=force_search)
