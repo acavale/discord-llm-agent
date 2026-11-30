@@ -75,6 +75,12 @@ _AMBIENT_FORMATS = [
      "gaming-flavored where it fits. A few lines at most, and make the choice genuinely hard."),
 ]
 
+# Sampling by intent: scheduled posts are the bot's creative output and run livelier than the
+# instance default (0.7); the extraction captures (riddle answer, news topics) run steadier so
+# the recorded ground truth is deterministic. Conversational replies keep the default.
+_SCHEDULED_TEMPERATURE = 0.9
+_CAPTURE_TEMPERATURE = 0.2
+
 # Directive appended to the poll_time schedule's instruction: the post is a native Discord
 # poll via the create_poll tool, not a text question.
 _POLL_DIRECTIVE = (
@@ -578,7 +584,8 @@ class DiscordAgent(discord.Client):
 
     async def _emit_chain(self, channel, cid: str, system_first: str, messages_first: list[dict], *,
                           allow_silence: bool = False, consume_budget: bool = False,
-                          force_first_tool: str | None = None, max_chain: int | None = None) -> str | None:
+                          force_first_tool: str | None = None, max_chain: int | None = None,
+                          temperature: float | None = None) -> str | None:
         """Send a response as a CHAIN of independent messages instead of one pre-split block. Each turn runs
         the agent (with its own tool calls), sends ONE message, records it, then asks decide_followup whether
         to send another, up to max_chain. After the first turn the system+messages are rebuilt from the live
@@ -604,6 +611,7 @@ class DiscordAgent(discord.Client):
                         allow_silence=(allow_silence if first else False),
                         max_rounds=self.max_rounds,
                         force_first_tool=(force_first_tool if first else None),
+                        temperature=temperature,
                     )
                 clean = _strip_control_tokens(result.text or "")
                 if not clean:
@@ -789,7 +797,7 @@ class DiscordAgent(discord.Client):
                     "Here is a riddle you just posted:\n\n" + text[:1200] +
                     "\n\nState the answer to this riddle in one short line. "
                     "Only the answer, no explanation.")}],
-                None)
+                None, _CAPTURE_TEMPERATURE)
             lines = (res.get("content") or "").strip().splitlines()
             answer = lines[0].strip()[:200] if lines else ""
         except Exception:  # noqa: BLE001
@@ -855,7 +863,7 @@ class DiscordAgent(discord.Client):
                     "Here is a news digest you just posted:\n\n" + text[:2000] +
                     "\n\nList the main topics of this digest as short phrases, one per line. "
                     "Only the topics, no explanation.")}],
-                None)
+                None, _CAPTURE_TEMPERATURE)
             lines = (res.get("content") or "").strip().splitlines()
             topics = [re.sub(r"^[-*\d.)\s]+", "", ln).strip() for ln in lines]
             topics = [t for t in topics if t][:6]
@@ -956,7 +964,8 @@ class DiscordAgent(discord.Client):
 
     async def _enforce_skeleton_variety(self, label: str, store: list[str], save,
                                         drop: set[str], channel, sch: dict, instruction: str,
-                                        text: str, force_search: bool) -> str:
+                                        text: str, force_search: bool,
+                                        temperature: float | None = None) -> str:
         """The skeleton guard, shared by every scheduled post type: if this post's skeleton
         matches one of the last 16 actually sent in its store, regenerate once with the repeated
         frame named; if the retry repeats a skeleton too, drop the post. Silence beats another
@@ -970,7 +979,7 @@ class DiscordAgent(discord.Client):
                 instruction + (f"\n\nYour draft opened with a frame you have already used: "
                                f"\"{skel}...\". Open a completely different way -- different first "
                                f"words, different shape, no version of that opening."),
-                force_search=force_search)
+                force_search=force_search, temperature=temperature)
             if not retry or self._violates_ban(retry):
                 logger.info("schedule %s %s retry unusable; skipping the post",
                             sch.get("id"), label)
@@ -992,7 +1001,8 @@ class DiscordAgent(discord.Client):
         repetition measurement reads. Log lines keep their exact historical wording."""
         return await self._enforce_skeleton_variety(
             "greeting", self._greet_skeletons, self._save_greet_skeletons,
-            self._greet_drop_tokens(match), channel, sch, instruction, text, force_search)
+            self._greet_drop_tokens(match), channel, sch, instruction, text, force_search,
+            temperature=_SCHEDULED_TEMPERATURE)
 
     async def _enforce_post_variety(self, channel, sch: dict, instruction: str, text: str,
                                     force_search: bool) -> str:
@@ -1003,7 +1013,8 @@ class DiscordAgent(discord.Client):
         return await self._enforce_skeleton_variety(
             "post", store,
             lambda: self._save_post_skeletons(self._post_skeleton_path, self._post_skeletons),
-            set(), channel, sch, instruction, text, force_search)
+            set(), channel, sch, instruction, text, force_search,
+            temperature=_SCHEDULED_TEMPERATURE)
 
     def _echoes_human(self, cid: str, text: str) -> bool:
         """True if the reply parrots a recent human line back verbatim.
@@ -1133,7 +1144,8 @@ class DiscordAgent(discord.Client):
         )
         return cid, system, [{"role": "user", "content": "Write your message now."}]
 
-    async def _run_for_channel(self, channel, instruction: str, force_search: bool = False) -> str | None:
+    async def _run_for_channel(self, channel, instruction: str, force_search: bool = False,
+                               temperature: float | None = None) -> str | None:
         """Single-shot post for a channel (schedules + inject): returns the text for the caller to send.
         force_search makes the model web_search before writing (info/news posts grounded in current facts)."""
         _cid, system, seed = self._post_context(channel, instruction)
@@ -1141,17 +1153,20 @@ class DiscordAgent(discord.Client):
                           channel=channel, guild=self._tool_guild(channel), llm=self.llm, vision_llm=self.vision_llm)
         result = await agentmod.run(self.llm, system, seed, self.enabled_tools, ctx,
                                     allow_silence=False, max_rounds=self.max_rounds,
-                                    force_first_tool=("web_search" if force_search else None))
+                                    force_first_tool=("web_search" if force_search else None),
+                                    temperature=temperature)
         return result.text
 
-    async def _chain_for_channel(self, channel, instruction: str, force_search: bool = False) -> str | None:
+    async def _chain_for_channel(self, channel, instruction: str, force_search: bool = False,
+                                 temperature: float | None = None) -> str | None:
         """Send-chain version of _run_for_channel (schedules/inject when send_chain is on): posts the seed as
         a chain that sends + records itself, serialized with conversational replies via the per-channel lock
         so the two can't interleave. Returns the last message sent (or None)."""
         cid, system, seed = self._post_context(channel, instruction)
         async with self._locks[cid]:
             return await self._emit_chain(channel, cid, system, seed, allow_silence=False,
-                                          force_first_tool=("web_search" if force_search else None))
+                                          force_first_tool=("web_search" if force_search else None),
+                                          temperature=temperature)
 
     def _system_for(self, cid: str, channel, present: set | None = None) -> str:
         name = self.channel_names.get(cid) or getattr(channel, "name", "channel")
@@ -1246,9 +1261,11 @@ class DiscordAgent(discord.Client):
             instruction += "\n\n" + _POLL_DIRECTIVE
         force_search = bool(sch.get("force_search", False))
         if self.chain_enabled and self._schedule_wants_chain(sch):
-            await self._chain_for_channel(channel, instruction, force_search=force_search)
+            await self._chain_for_channel(channel, instruction, force_search=force_search,
+                                          temperature=_SCHEDULED_TEMPERATURE)
             return
-        text = await self._run_for_channel(channel, instruction, force_search=force_search)
+        text = await self._run_for_channel(channel, instruction, force_search=force_search,
+                                           temperature=_SCHEDULED_TEMPERATURE)
         offender = self._violates_ban(text or "")
         if offender:
             # Scheduled posts are unprompted, so silence is a perfectly fine outcome: retry once with the
@@ -1259,6 +1276,7 @@ class DiscordAgent(discord.Client):
                 instruction + (f"\n\nDo NOT use the phrase \"{offender}\" or any variation of it -- you have "
                                f"overused it. Take a completely different angle and opening."),
                 force_search=force_search,
+                temperature=_SCHEDULED_TEMPERATURE,
             )
             if self._violates_ban(text or ""):
                 logger.info("schedule %s retry still used a banned phrase; skipping the post", sch.get("id"))

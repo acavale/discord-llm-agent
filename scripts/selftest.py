@@ -564,6 +564,29 @@ async def main() -> int:
     assert _res.text == "done searching", _res.text
     print("search_cap OK")
 
+    # temperature_settings: agent.run threads its temperature argument into every complete
+    # call (rounds and the forced final answer); without one, calls see None (instance
+    # default). The scheduled/capture constants bracket the default: livelier for scheduled
+    # posts, steadier for extraction captures.
+    class _TempLLM:
+        def __init__(self):
+            self.temps = []
+
+        def complete(self, messages, tools=None, temperature=None, tool_choice="auto"):
+            self.temps.append(temperature)
+            return {"content": "ok", "tool_calls": []}
+
+    _tl = _TempLLM()
+    _res = await _agentmod.run(_tl, "sys", [{"role": "user", "content": "hi"}], set(), None,
+                               temperature=0.9)
+    assert _res.text == "ok" and _tl.temps and all(t == 0.9 for t in _tl.temps), _tl.temps
+    _tl2 = _TempLLM()
+    await _agentmod.run(_tl2, "sys", [{"role": "user", "content": "hi"}], set(), None)
+    assert _tl2.temps and all(t is None for t in _tl2.temps), _tl2.temps
+    from discord_agent import discord_app as _appmod2
+    assert _appmod2._SCHEDULED_TEMPERATURE > 0.7 > _appmod2._CAPTURE_TEMPERATURE
+    print("temperature_settings OK")
+
     # anti-repeat guard: a near-duplicate of a recent bot line (or one with just a number changed) is caught;
     # a genuinely new line passes. This is the code backstop against the local model's verbatim loop.
     c.transcripts.add("55", _Entry(user="agent", content="the cube grim is live in the game not just a vibe the unstable event starts in 45 minutes", is_bot=True))

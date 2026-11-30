@@ -76,6 +76,7 @@ async def run(
     allow_silence: bool = False,
     max_rounds: int = 6,
     force_first_tool: str | None = None,
+    temperature: float | None = None,
 ) -> AgentResult:
     system = system_prompt + (_SILENCE_GUIDANCE if allow_silence else "")
     if force_first_tool:
@@ -97,7 +98,7 @@ async def run(
         tool_choice = "auto"
         if _round == 0 and force_first_tool and schema_list and force_first_tool in enabled_tools:
             tool_choice = {"type": "function", "function": {"name": force_first_tool}}
-        resp = await asyncio.to_thread(llm.complete, convo, schema_list or None, None, tool_choice)
+        resp = await asyncio.to_thread(llm.complete, convo, schema_list or None, temperature, tool_choice)
         tool_calls = resp["tool_calls"]
 
         if not tool_calls:
@@ -126,7 +127,7 @@ async def run(
             schema_list = [s for s in schema_list if s.get("function", {}).get("name") != "web_search"]
 
     # Out of tool rounds: force a final answer with no tools.
-    resp = await asyncio.to_thread(llm.complete, convo, None)
+    resp = await asyncio.to_thread(llm.complete, convo, None, temperature)
     text = (resp["content"] or "").strip()
     if not text or _is_silence(text):
         return AgentResult(text=None)
