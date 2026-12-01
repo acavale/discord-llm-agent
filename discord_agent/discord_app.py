@@ -19,7 +19,8 @@ import discord
 from . import agent as agentmod
 from . import reflection as reflectmod
 from . import tools as toolreg
-from .context import Entry, Transcripts, build_system_prompt, build_user_messages, find_anchor
+from .context import (Entry, Transcripts, best_embedding_match, build_system_prompt,
+                      build_user_messages, embedding_verdict, find_anchor)
 from .gate import Gate, RhythmBudget
 from .llm import LLM
 from .memory import MemberMemory, Quirks
@@ -557,6 +558,8 @@ class DiscordAgent(discord.Client):
             if entries:
                 logger.info("gate: ch%s trigger=#%s anchor=%s via=%s score=%.2f",
                             cid, entries[-1].seq, f"#{_aseq}" if _aseq else "none", _via, _score)
+                if _via == "abstain" and len(entries) >= 2 and not entries[-1].is_bot:
+                    asyncio.create_task(self._gate_embed_shadow(cid, entries))
         except Exception:
             pass
         if self.chain_enabled:
@@ -1114,6 +1117,30 @@ class DiscordAgent(discord.Client):
         # Per-channel lock serializes responses in a channel so two fast triggers can't overlap.
         async with self._locks[cid]:
             await self._respond(channel, cid, allow_silence=allow_silence, consume_budget=consume_budget)
+
+    async def _gate_embed_shadow(self, cid: str, entries: list) -> None:
+        """Shadow embedding layer for the continuation gate: when the lexical layers
+        abstain, embed the trigger against the recent lines and log the closest match.
+        Fire-and-forget so it never adds latency to a reply; log-only until the bands
+        are tuned on real traffic."""
+        try:
+            trig = entries[-1]
+            prior = [e for e in entries[:-1] if (e.content or "").strip()][-12:]
+            if not prior:
+                return
+            model = self.cfg.get("gate", "embed_model", default="nomic-embed-text")
+            texts = [trig.content or ""] + [e.content for e in prior]
+            vecs = await asyncio.to_thread(self.llm.embed, texts, model)
+            if not vecs or len(vecs) != len(texts):
+                logger.info("gate-embed: ch%s trigger=#%s unavailable", cid, trig.seq)
+                return
+            idx, cos, margin = best_embedding_match(vecs[0], vecs[1:])
+            if idx < 0:
+                return
+            logger.info("gate-embed: ch%s trigger=#%s best=#%s cos=%.3f margin=%.3f verdict=%s",
+                        cid, trig.seq, prior[idx].seq, cos, margin, embedding_verdict(cos, margin))
+        except Exception:
+            pass
 
     def _cancel_pending(self, cid: str) -> None:
         p = self._pending.pop(cid, None)

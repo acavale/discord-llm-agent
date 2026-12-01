@@ -91,6 +91,26 @@ class LLM:
         # of the xAI path by default so we never send non-standard fields to Grok.
         self.extra_payload = dict(extra_payload or {})
 
+    def embed(self, texts: list[str], model: str) -> list[list[float]] | None:
+        """Batch embeddings from the same provider base URL (Ollama serves /embeddings
+        alongside /chat/completions). Texts get the document prefix the nomic family
+        expects. Returns None on any failure -- callers treat embeddings as optional."""
+        url = self.url[: -len("/chat/completions")] + "/embeddings"
+        try:
+            resp = requests.post(
+                url,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                },
+                json={"model": model, "input": ["search_document: " + t for t in texts]},
+                timeout=30,
+            )
+            resp.raise_for_status()
+            return [d["embedding"] for d in resp.json()["data"]]
+        except Exception:
+            return None
+
     def complete(
         self,
         messages: list[dict],

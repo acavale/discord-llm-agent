@@ -1403,6 +1403,15 @@ async def main() -> int:
     assert _fa(_g6) == (1, "same_author", 1.0), _fa(_g6)
     print("continuation_gate OK")
 
+    # embedding layer helpers: cosine best-match with margin, and the shadow verdict bands.
+    from discord_agent.context import best_embedding_match as _bem, embedding_verdict as _ev
+    _idx, _cos, _marg = _bem([1.0, 0.0], [[0.0, 1.0], [1.0, 0.0], [0.7, 0.7]])
+    assert _idx == 1 and _cos == 1.0 and _marg > 0.29, (_idx, _cos, _marg)
+    assert _bem([1.0, 0.0], []) == (-1, 0.0, 0.0)
+    assert _ev(0.63, 0.08) == "link" and _ev(0.63, 0.02) == "weak"
+    assert _ev(0.56, 0.20) == "weak" and _ev(0.50, 0.20) == "none"
+    print("embedding_gate OK")
+
     _sys = _bsp0("P {memory} Q {quirks} on {date} at {time}", "MEM", "QUIRK", "chan", "DIG", chatter=[])
     assert "GROUNDING:" in _sys and "never" in _sys.lower(), _sys
     print("grounding_format OK")

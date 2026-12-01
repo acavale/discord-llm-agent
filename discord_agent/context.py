@@ -5,6 +5,7 @@ building. This is where the hybrid memory comes together (local full + global di
 from __future__ import annotations
 
 import datetime
+import math
 import re
 import time
 from collections import defaultdict, deque
@@ -255,6 +256,34 @@ def find_anchor(entries: list[Entry]) -> tuple[int | None, str, float]:
             if len(scored) == 1 or scored[0][0] >= 1.5 * scored[1][0]:
                 return scored[0][2], "overlap", round(scored[0][0], 2)
     return None, "abstain", 0.0
+
+
+def best_embedding_match(vec: list[float], cand_vecs: list[list[float]]) -> tuple[int, float, float]:
+    """(index, cosine, margin over the runner-up) of the closest candidate vector."""
+    def _cos(a: list[float], b: list[float]) -> float:
+        dot = sum(x * y for x, y in zip(a, b))
+        na = math.sqrt(sum(x * x for x in a))
+        nb = math.sqrt(sum(y * y for y in b))
+        return dot / (na * nb) if na and nb else 0.0
+
+    scored = sorted(((_cos(vec, c), i) for i, c in enumerate(cand_vecs)), reverse=True)
+    if not scored:
+        return -1, 0.0, 0.0
+    best_cos, best_idx = scored[0]
+    margin = best_cos - scored[1][0] if len(scored) > 1 else best_cos
+    return best_idx, round(best_cos, 3), round(margin, 3)
+
+
+def embedding_verdict(cos: float, margin: float) -> str:
+    """Shadow bands for the embedding layer, starting points only: a probe on the tower
+    put a true semantic link at 0.63-0.67 and unrelated short lines at 0.49-0.54, so the
+    floor sits above the noise and a link also needs daylight over the runner-up. The
+    gate's own logs are where these numbers get tuned."""
+    if cos >= 0.58 and margin >= 0.05:
+        return "link"
+    if cos >= 0.55:
+        return "weak"
+    return "none"
 
 
 def build_user_messages(entries: list[Entry], max_chars: int = 2800, entry_cap: int = 400) -> list[dict]:
