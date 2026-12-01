@@ -23,6 +23,14 @@ class Entry:
     # a Steam Machine comment was read as a standalone remark and answered with invention.
     reply_to_user: str | None = None
     reply_to_text: str | None = None
+    # Short per-channel sequence number, stamped by Transcripts.add, so transcript lines can
+    # be anchored as [#n] and a reply can point at the exact line it answers. msg_id is the
+    # Discord snowflake of this message and reply_to_msg_id of its target; the store resolves
+    # the target's seq from them while both are in the buffer.
+    seq: int = 0
+    msg_id: int | None = None
+    reply_to_msg_id: int | None = None
+    reply_to_seq: int | None = None
 
 
 class Transcripts:
@@ -33,8 +41,16 @@ class Transcripts:
         self._buf: dict[str, deque] = defaultdict(lambda: deque(maxlen=maxlen))
         self._last_human_ts: dict[str, float] = {}
         self._last_bot_ts: dict[str, float] = {}
+        self._seq: dict[str, int] = {}
 
     def add(self, channel_id: str, entry: Entry) -> None:
+        self._seq[channel_id] = self._seq.get(channel_id, 0) + 1
+        entry.seq = self._seq[channel_id]
+        if entry.reply_to_msg_id is not None and entry.reply_to_seq is None:
+            for prior in self._buf[channel_id]:
+                if prior.msg_id == entry.reply_to_msg_id:
+                    entry.reply_to_seq = prior.seq
+                    break
         self._buf[channel_id].append(entry)
         if entry.is_bot:
             self._last_bot_ts[channel_id] = entry.ts
@@ -47,10 +63,12 @@ class Transcripts:
             self._buf.clear()
             self._last_human_ts.clear()
             self._last_bot_ts.clear()
+            self._seq.clear()
         else:
             self._buf.pop(channel_id, None)
             self._last_human_ts.pop(channel_id, None)
             self._last_bot_ts.pop(channel_id, None)
+            self._seq.pop(channel_id, None)
 
     def recent(self, channel_id: str, n: int | None = None) -> list[Entry]:
         items = list(self._buf[channel_id])
@@ -86,6 +104,15 @@ class Transcripts:
 # This is the fix for v1's failure: it kept conditioning on its own recent outputs and collapsed into one
 # clipped, repetitive mode. The stable voice is anchored by the persona; this keeps the surface form from
 # running away with itself.
+_GROUNDING_GUARD = (
+    "\n\nGROUNDING: transcript lines carry [#id] numbers, and a line marked as a reply continues the"
+    " thread of the line it answers, even when other topics intervene. Answer the thread the newest"
+    " line belongs to. Never claim someone said something that is not in the transcript, and never"
+    " invent a connection between messages. If the newest line does not connect to anything shown,"
+    " treat it as a new topic."
+)
+
+
 _STABILITY_GUARD = (
     "\n\nStay in character, but do not collapse into a rut. Do not imitate, repeat, or escalate the theme or "
     "the sentence-shape of your OWN recent messages, even when the conversation pushes you toward one fixed "
@@ -148,7 +175,7 @@ def build_system_prompt(
         " sidestep it into a joke or a pile of observations. Everything else (member profiles, other channels,"
         " who's online) is background you may draw on only when it serves that reply."
     )
-    result = base + _STABILITY_GUARD
+    result = base + _GROUNDING_GUARD + _STABILITY_GUARD
     # The current date/time goes LAST, after every stable block. The local model caches the
     # longest prompt prefix it has seen before, and prefill of the uncached remainder is the
     # bot's latency floor (~17 tokens/s): a volatile string mid-prompt makes everything after
@@ -190,11 +217,13 @@ def build_user_messages(entries: list[Entry], max_chars: int = 2800, entry_cap: 
             text += " " + " ".join(f"[image: {d}]" for d in e.image_descs)
         if i != last and len(text) > entry_cap:
             text = text[:entry_cap]
+        anchor = f"[#{e.seq}] " if e.seq else ""
         if e.reply_to_user:
             snippet = (e.reply_to_text or "").strip().replace("\n", " ")[:120]
-            lines.append(f'{speaker} (replying to {e.reply_to_user}: "{snippet}"): {text}')
+            target = f"#{e.reply_to_seq}, " if e.reply_to_seq else ""
+            lines.append(f'{anchor}{speaker} (replying to {target}{e.reply_to_user}: "{snippet}"): {text}')
         else:
-            lines.append(f"{speaker}: {text}")
+            lines.append(f"{anchor}{speaker}: {text}")
     kept: list[str] = []
     total = 0
     for line in reversed(lines):

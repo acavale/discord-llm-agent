@@ -1363,6 +1363,25 @@ async def main() -> int:
     assert "q" * 121 not in _out.split("agreed")[0], _out  # snippet capped at 120 chars
     print("reply_chain_context OK")
 
+    # grounding_format: the store stamps per-channel sequence numbers and resolves a reply's
+    # target seq from message ids; rendered lines carry [#n] anchors and reply arrows; the
+    # system prompt carries the grounding guard.
+    from discord_agent.context import Transcripts as _Tr
+    _tr = _Tr()
+    _tr.add("c1", _E2(user="amy", content="the steam machine reveal was wild", msg_id=100))
+    _tr.add("c1", _E2(user="bob", content="2tb is not enough though", msg_id=101,
+                      reply_to_user="amy", reply_to_text="the steam machine reveal was wild",
+                      reply_to_msg_id=100))
+    _ents = _tr.recent("c1")
+    assert _ents[0].seq == 1 and _ents[1].seq == 2 and _ents[1].reply_to_seq == 1, _ents
+    _out = _bum(_ents)[0]["content"]
+    assert "[#1] amy: the steam machine reveal was wild" in _out, _out
+    assert '[#2] bob (replying to #1, amy: "the steam machine reveal was wild")' in _out, _out
+    from discord_agent.context import build_system_prompt as _bsp0
+    _sys = _bsp0("P {memory} Q {quirks} on {date} at {time}", "MEM", "QUIRK", "chan", "DIG", chatter=[])
+    assert "GROUNDING:" in _sys and "never" in _sys.lower(), _sys
+    print("grounding_format OK")
+
     # prompt_parts: build_system_prompt reports the char size of each variable part
     from discord_agent.context import build_system_prompt as _bsp
     _parts: dict = {}
