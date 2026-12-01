@@ -541,7 +541,7 @@ async def main() -> int:
     from discord_agent.agent import _SEARCH_CAP
 
     class _SearchLLM:
-        def complete(self, messages, tools=None, temperature=None, tool_choice="auto"):
+        def complete(self, messages, tools=None, temperature=None, tool_choice="auto", timeout=None):
             names = {t.get("function", {}).get("name") for t in (tools or [])}
             if "web_search" in names:
                 return {"content": "", "tool_calls": [{"id": "", "name": "web_search", "arguments": {"query": "x"}}]}
@@ -572,7 +572,7 @@ async def main() -> int:
         def __init__(self):
             self.temps = []
 
-        def complete(self, messages, tools=None, temperature=None, tool_choice="auto"):
+        def complete(self, messages, tools=None, temperature=None, tool_choice="auto", timeout=None):
             self.temps.append(temperature)
             return {"content": "ok", "tool_calls": []}
 
@@ -586,6 +586,26 @@ async def main() -> int:
     from discord_agent import discord_app as _appmod2
     assert _appmod2._SCHEDULED_TEMPERATURE > 0.7 > _appmod2._CAPTURE_TEMPERATURE
     print("temperature_settings OK")
+
+    # timeout_settings: agent.run threads its timeout argument into every complete call the
+    # same way; without one, calls see None (client default). Scheduled posts get the long
+    # leash (nobody waits on them); the constant must clear the 300s that ate a digest.
+    class _TimeoutLLM:
+        def __init__(self):
+            self.timeouts = []
+
+        def complete(self, messages, tools=None, temperature=None, tool_choice="auto", timeout=None):
+            self.timeouts.append(timeout)
+            return {"content": "ok", "tool_calls": []}
+
+    _to = _TimeoutLLM()
+    await _agentmod.run(_to, "sys", [{"role": "user", "content": "hi"}], set(), None, timeout=900)
+    assert _to.timeouts and all(t == 900 for t in _to.timeouts), _to.timeouts
+    _to2 = _TimeoutLLM()
+    await _agentmod.run(_to2, "sys", [{"role": "user", "content": "hi"}], set(), None)
+    assert _to2.timeouts and all(t is None for t in _to2.timeouts), _to2.timeouts
+    assert _appmod2._SCHEDULED_TIMEOUT >= 900
+    print("timeout_settings OK")
 
     # anti-repeat guard: a near-duplicate of a recent bot line (or one with just a number changed) is caught;
     # a genuinely new line passes. This is the code backstop against the local model's verbatim loop.
@@ -751,7 +771,7 @@ async def main() -> int:
         def __init__(self):
             self.n = 0
 
-        def complete(self, messages, tools=None, temperature=None, tool_choice="auto"):
+        def complete(self, messages, tools=None, temperature=None, tool_choice="auto", timeout=None):
             self.n += 1
             if self.n == 1:
                 return {"content": "", "tool_calls": [

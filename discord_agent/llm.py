@@ -97,6 +97,7 @@ class LLM:
         tools: list[dict] | None = None,
         temperature: float | None = None,
         tool_choice: str = "auto",
+        timeout: float | None = None,
     ) -> dict:
         """Return {"content": str, "tool_calls": [{"id","name","arguments"}]}.
 
@@ -124,7 +125,7 @@ class LLM:
                     "Authorization": f"Bearer {self.api_key}",
                 },
                 json=payload,
-                timeout=self.timeout,
+                timeout=self.timeout if timeout is None else timeout,
             )
             resp.raise_for_status()
             data = resp.json()

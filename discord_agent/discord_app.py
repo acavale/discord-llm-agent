@@ -80,6 +80,10 @@ _AMBIENT_FORMATS = [
 # the recorded ground truth is deterministic. Conversational replies keep the default.
 _SCHEDULED_TEMPERATURE = 0.9
 _CAPTURE_TEMPERATURE = 0.2
+# Nobody waits on a scheduled post, so its generations get far more time than a conversational
+# reply: the 300s client default ate the 2026-11-30 news digest on its third call (two search
+# rounds in, then a read timeout and silence). Scheduled runs only; replies keep the default.
+_SCHEDULED_TIMEOUT = 900
 
 # Directive appended to the poll_time schedule's instruction: the post is a native Discord
 # poll via the create_poll tool, not a text question.
@@ -1002,7 +1006,7 @@ class DiscordAgent(discord.Client):
         return await self._enforce_skeleton_variety(
             "greeting", self._greet_skeletons, self._save_greet_skeletons,
             self._greet_drop_tokens(match), channel, sch, instruction, text, force_search,
-            temperature=_SCHEDULED_TEMPERATURE)
+            temperature=_SCHEDULED_TEMPERATURE, timeout=_SCHEDULED_TIMEOUT)
 
     async def _enforce_post_variety(self, channel, sch: dict, instruction: str, text: str,
                                     force_search: bool) -> str:
@@ -1014,7 +1018,7 @@ class DiscordAgent(discord.Client):
             "post", store,
             lambda: self._save_post_skeletons(self._post_skeleton_path, self._post_skeletons),
             set(), channel, sch, instruction, text, force_search,
-            temperature=_SCHEDULED_TEMPERATURE)
+            temperature=_SCHEDULED_TEMPERATURE, timeout=_SCHEDULED_TIMEOUT)
 
     def _echoes_human(self, cid: str, text: str) -> bool:
         """True if the reply parrots a recent human line back verbatim.
@@ -1262,10 +1266,10 @@ class DiscordAgent(discord.Client):
         force_search = bool(sch.get("force_search", False))
         if self.chain_enabled and self._schedule_wants_chain(sch):
             await self._chain_for_channel(channel, instruction, force_search=force_search,
-                                          temperature=_SCHEDULED_TEMPERATURE)
+                                          temperature=_SCHEDULED_TEMPERATURE, timeout=_SCHEDULED_TIMEOUT)
             return
         text = await self._run_for_channel(channel, instruction, force_search=force_search,
-                                           temperature=_SCHEDULED_TEMPERATURE)
+                                           temperature=_SCHEDULED_TEMPERATURE, timeout=_SCHEDULED_TIMEOUT)
         offender = self._violates_ban(text or "")
         if offender:
             # Scheduled posts are unprompted, so silence is a perfectly fine outcome: retry once with the
@@ -1276,7 +1280,7 @@ class DiscordAgent(discord.Client):
                 instruction + (f"\n\nDo NOT use the phrase \"{offender}\" or any variation of it -- you have "
                                f"overused it. Take a completely different angle and opening."),
                 force_search=force_search,
-                temperature=_SCHEDULED_TEMPERATURE,
+                temperature=_SCHEDULED_TEMPERATURE, timeout=_SCHEDULED_TIMEOUT,
             )
             if self._violates_ban(text or ""):
                 logger.info("schedule %s retry still used a banned phrase; skipping the post", sch.get("id"))
