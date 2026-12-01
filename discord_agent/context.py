@@ -17,6 +17,12 @@ class Entry:
     ts: float = field(default_factory=time.time)
     is_bot: bool = False
     image_descs: list[str] = field(default_factory=list)
+    # Reply-chain context: when this message was sent as a Discord reply to another message,
+    # who that message was from and what it said (snippet). Without it the model reads a flat
+    # list of lines and guesses what a comment answers -- the "2tb" failure, where a reply to
+    # a Steam Machine comment was read as a standalone remark and answered with invention.
+    reply_to_user: str | None = None
+    reply_to_text: str | None = None
 
 
 class Transcripts:
@@ -184,7 +190,11 @@ def build_user_messages(entries: list[Entry], max_chars: int = 2800, entry_cap: 
             text += " " + " ".join(f"[image: {d}]" for d in e.image_descs)
         if i != last and len(text) > entry_cap:
             text = text[:entry_cap]
-        lines.append(f"{speaker}: {text}")
+        if e.reply_to_user:
+            snippet = (e.reply_to_text or "").strip().replace("\n", " ")[:120]
+            lines.append(f'{speaker} (replying to {e.reply_to_user}: "{snippet}"): {text}')
+        else:
+            lines.append(f"{speaker}: {text}")
     kept: list[str] = []
     total = 0
     for line in reversed(lines):

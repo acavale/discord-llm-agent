@@ -1348,6 +1348,21 @@ async def main() -> int:
     assert "z" * 5000 in _out, "newest entry is always kept whole"
     print("transcript_budget OK")
 
+    # reply_chain_context: a Discord reply renders with its target (author + snippet) so the
+    # model can see what the comment answers; plain messages render exactly as before, and a
+    # long target is cut to the snippet cap.
+    _thread = [_E2(user="amy", content="the steam machine reveal was wild"),
+               _E2(user="bob", content="2tb is not enough though",
+                   reply_to_user="amy", reply_to_text="the steam machine reveal was wild")]
+    _out = _bum(_thread)[0]["content"]
+    assert 'bob (replying to amy: "the steam machine reveal was wild"): 2tb is not enough though' in _out, _out
+    assert "amy: the steam machine reveal was wild" in _out, _out
+    _long_target = [_E2(user="amy", content="short take"),
+                    _E2(user="bob", content="agreed", reply_to_user="amy", reply_to_text="q" * 300)]
+    _out = _bum(_long_target)[0]["content"]
+    assert "q" * 121 not in _out.split("agreed")[0], _out  # snippet capped at 120 chars
+    print("reply_chain_context OK")
+
     # prompt_parts: build_system_prompt reports the char size of each variable part
     from discord_agent.context import build_system_prompt as _bsp
     _parts: dict = {}

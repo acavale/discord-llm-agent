@@ -436,6 +436,16 @@ class DiscordAgent(discord.Client):
         return groups
 
     # ---------- messages ----------
+    @staticmethod
+    def _reply_context(message) -> tuple[str | None, str | None]:
+        """(author, snippet) of the message this one replies to, when Discord resolved it."""
+        ref = getattr(message, "reference", None)
+        resolved = getattr(ref, "resolved", None) if ref else None
+        if resolved is None or getattr(resolved, "author", None) is None:
+            return None, None
+        text = (getattr(resolved, "content", "") or "").strip()
+        return resolved.author.display_name, (text[:200] or None)
+
     async def on_message(self, message: discord.Message) -> None:
         if message.author == self.user:
             return
@@ -460,8 +470,10 @@ class DiscordAgent(discord.Client):
             if not await self._dm_allowed(message):
                 return
             image_descs = await self._caption_images(message.attachments) if message.attachments else []
+            rtu, rtt = self._reply_context(message)
             self.transcripts.add(cid, Entry(user=message.author.display_name,
-                                            content=clean or "[image]", image_descs=image_descs))
+                                            content=clean or "[image]", image_descs=image_descs,
+                                            reply_to_user=rtu, reply_to_text=rtt))
             self._cancel_pending(cid)
             await self._respond_now(message.channel, cid, allow_silence=False)
             return
@@ -486,8 +498,9 @@ class DiscordAgent(discord.Client):
                 self.msgstore.log, self.guild_id, cid, str(message.author.id),
                 message.author.display_name, clean or "[image]", "text", False,
             )
+        rtu, rtt = self._reply_context(message)
         self.transcripts.add(cid, Entry(user=message.author.display_name, content=clean or "[image]",
-                                        image_descs=image_descs))
+                                        image_descs=image_descs, reply_to_user=rtu, reply_to_text=rtt))
 
         # PENNED to the configured allowlisted channels: everywhere else (general/game) the bot ONLY archives
         # + learns from the chatter, and NEVER responds -- not to @mentions, replies, or name-drops.
