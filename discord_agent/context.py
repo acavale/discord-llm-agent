@@ -5,6 +5,7 @@ building. This is where the hybrid memory comes together (local full + global di
 from __future__ import annotations
 
 import datetime
+import re
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -198,6 +199,62 @@ def build_system_prompt(
             "total_chars": len(result),
         })
     return result
+
+
+_STOPWORDS = frozenset({
+    "the", "and", "for", "are", "but", "not", "you", "all", "any", "can", "had", "her", "was",
+    "one", "our", "out", "has", "have", "this", "that", "with", "they", "been", "were", "will",
+    "would", "there", "their", "what", "when", "your", "about", "which", "them", "then", "than",
+    "into", "just", "like", "over", "such", "take", "year", "back", "most", "know", "good",
+    "much", "some", "very", "also", "well", "only", "even", "still", "being", "here", "why",
+    "how", "did", "get", "let", "say", "she", "too", "use", "way", "off", "gonna", "yeah",
+    "lol", "tho", "though", "really", "actually", "probably", "right", "now", "got",
+})
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z0-9]+", (text or "").lower())
+            if len(t) >= 3 and t not in _STOPWORDS}
+
+
+def find_anchor(entries: list[Entry]) -> tuple[int | None, str, float]:
+    """Continuation gate (shadow): which earlier line the LAST entry continues, decided in
+    code, never by the model. Layers, strongest first: a Discord reply edge; a participant
+    named in the text; the same author continuing a short fragment; content-token overlap
+    that clears a floor and beats the runner-up by a margin. Anything else abstains --
+    an unconnected line is a new topic, not a guessing opportunity. Returns
+    (anchor_seq | None, via, score). Lexical overlap cannot catch purely semantic links
+    (a '2tb' follow-up shares no words with the storage comment it answers); an embedding
+    scorer is the planned next layer, and thresholds get tuned on this gate's own logs."""
+    if len(entries) < 2:
+        return None, "abstain", 0.0
+    trig = entries[-1]
+    if trig.reply_to_seq:
+        return trig.reply_to_seq, "reply", 1.0
+    raw = set(re.findall(r"[a-z0-9]+", (trig.content or "").lower()))
+    latest_by_speaker: dict[str, Entry] = {}
+    for e in entries[:-1]:
+        latest_by_speaker[e.user.lower()] = e
+    for name, e in latest_by_speaker.items():
+        first = name.split()[0] if name else ""
+        if name in raw or (len(first) >= 3 and first in raw):
+            return e.seq, "mention", 1.0
+    prev = entries[-2]
+    if trig.user == prev.user and len(raw) <= 6:
+        return prev.seq, "same_author", 1.0
+    ttoks = _content_tokens(trig.content or "")
+    if len(ttoks) >= 2:
+        scored: list[tuple[float, int, int]] = []
+        for e in entries[:-1]:
+            etoks = _content_tokens(e.content or "")
+            inter = len(ttoks & etoks)
+            if inter >= 2:
+                scored.append((inter / min(len(ttoks), len(etoks)), inter, e.seq))
+        scored.sort(key=lambda s: (s[0], s[1]), reverse=True)
+        if scored and scored[0][0] >= 0.34:
+            if len(scored) == 1 or scored[0][0] >= 1.5 * scored[1][0]:
+                return scored[0][2], "overlap", round(scored[0][0], 2)
+    return None, "abstain", 0.0
 
 
 def build_user_messages(entries: list[Entry], max_chars: int = 2800, entry_cap: int = 400) -> list[dict]:

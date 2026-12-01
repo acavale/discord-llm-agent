@@ -19,7 +19,7 @@ import discord
 from . import agent as agentmod
 from . import reflection as reflectmod
 from . import tools as toolreg
-from .context import Entry, Transcripts, build_system_prompt, build_user_messages
+from .context import Entry, Transcripts, build_system_prompt, build_user_messages, find_anchor
 from .gate import Gate, RhythmBudget
 from .llm import LLM
 from .memory import MemberMemory, Quirks
@@ -551,9 +551,17 @@ class DiscordAgent(discord.Client):
 
     # ---------- the shared response path ----------
     async def _respond(self, channel, cid: str, allow_silence: bool, consume_budget: bool = False) -> None:
+        entries = self.transcripts.recent(cid, self.transcript_n)
+        try:  # shadow continuation gate: classify only, never affects the prompt yet
+            _aseq, _via, _score = find_anchor(entries)
+            if entries:
+                logger.info("gate: ch%s trigger=#%s anchor=%s via=%s score=%.2f",
+                            cid, entries[-1].seq, f"#{_aseq}" if _aseq else "none", _via, _score)
+        except Exception:
+            pass
         if self.chain_enabled:
             system = self._system_for(cid, channel, self._present_users(cid))
-            user_msgs = build_user_messages(self.transcripts.recent(cid, self.transcript_n))
+            user_msgs = build_user_messages(entries)
             await self._emit_chain(channel, cid, system, user_msgs,
                                    allow_silence=allow_silence, consume_budget=consume_budget)
             self._maybe_reflect(cid)
@@ -561,7 +569,7 @@ class DiscordAgent(discord.Client):
         system = self._system_for(cid, channel, self._present_users(cid))
         target = random.choices([1, 2, 3], weights=self.msg_count_weights, k=1)[0]
         system += self._msg_count_directive(target)
-        user_msgs = build_user_messages(self.transcripts.recent(cid, self.transcript_n))
+        user_msgs = build_user_messages(entries)
         ctx = ToolContext(self.cfg, self.store, self.msgstore, self.member_memory, self.quirks,
                            channel=channel, guild=self._tool_guild(channel), llm=self.llm, vision_llm=self.vision_llm)
         async with channel.typing():

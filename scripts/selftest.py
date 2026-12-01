@@ -1378,6 +1378,31 @@ async def main() -> int:
     assert "[#1] amy: the steam machine reveal was wild" in _out, _out
     assert '[#2] bob (replying to #1, amy: "the steam machine reveal was wild")' in _out, _out
     from discord_agent.context import build_system_prompt as _bsp0
+    # continuation_gate: find_anchor layers (reply > mention > same-author fragment >
+    # overlap with floor + margin > abstain), all decided in code.
+    from discord_agent.context import find_anchor as _fa
+    _g = [_E2(seq=1, user="amy", content="the new patch broke the audio driver"),
+          _E2(seq=2, user="bob", content="my mods are gone again"),
+          _E2(seq=3, user="kai", content="patch broke my audio too")]
+    assert _fa(_g) == (1, "overlap", 1.0), _fa(_g)
+    _g2 = [_E2(seq=1, user="amy", content="steam machine reveal was wild"),
+           _E2(seq=2, user="bob", content="amy did you see the price")]
+    assert _fa(_g2)[1] == "mention" and _fa(_g2)[0] == 1, _fa(_g2)
+    _g3 = [_E2(seq=1, user="amy", content="steam machine reveal was wild", msg_id=100),
+           _E2(seq=2, user="bob", content="totally unrelated words here", reply_to_seq=1)]
+    assert _fa(_g3) == (1, "reply", 1.0), _fa(_g3)
+    _g4 = [_E2(seq=1, user="amy", content="patch broke the audio driver badly"),
+           _E2(seq=2, user="bob", content="patch fixed the audio settings now"),
+           _E2(seq=3, user="kai", content="patch audio")]
+    assert _fa(_g4)[1] == "abstain", _fa(_g4)  # both candidates score 1.0: no margin, abstain
+    _g5 = [_E2(seq=1, user="amy", content="quantum bananas orbit the lighthouse"),
+           _E2(seq=2, user="bob", content="completely different subject entirely")]
+    assert _fa(_g5) == (None, "abstain", 0.0), _fa(_g5)
+    _g6 = [_E2(seq=1, user="amy", content="first part of my thought"),
+           _E2(seq=2, user="amy", content="and also this bit")]
+    assert _fa(_g6) == (1, "same_author", 1.0), _fa(_g6)
+    print("continuation_gate OK")
+
     _sys = _bsp0("P {memory} Q {quirks} on {date} at {time}", "MEM", "QUIRK", "chan", "DIG", chatter=[])
     assert "GROUNDING:" in _sys and "never" in _sys.lower(), _sys
     print("grounding_format OK")
