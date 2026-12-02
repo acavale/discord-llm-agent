@@ -19,8 +19,15 @@ import discord
 from . import agent as agentmod
 from . import reflection as reflectmod
 from . import tools as toolreg
-from .context import (Entry, Transcripts, best_embedding_match, build_system_prompt,
-                      build_user_messages, embedding_verdict, find_anchor)
+from .context import (
+    Entry,
+    Transcripts,
+    best_embedding_match,
+    build_system_prompt,
+    build_user_messages,
+    embedding_verdict,
+    find_anchor,
+)
 from .gate import Gate, RhythmBudget
 from .llm import LLM
 from .memory import MemberMemory, Quirks

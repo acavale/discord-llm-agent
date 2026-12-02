@@ -1378,6 +1378,7 @@ async def main() -> int:
     assert "[#1] amy: the steam machine reveal was wild" in _out, _out
     assert '[#2] bob (replying to #1, amy: "the steam machine reveal was wild")' in _out, _out
     from discord_agent.context import build_system_prompt as _bsp0
+
     # continuation_gate: find_anchor layers (reply > mention > same-author fragment >
     # overlap with floor + margin > abstain), all decided in code.
     from discord_agent.context import find_anchor as _fa
@@ -1404,7 +1405,8 @@ async def main() -> int:
     print("continuation_gate OK")
 
     # embedding layer helpers: cosine best-match with margin, and the shadow verdict bands.
-    from discord_agent.context import best_embedding_match as _bem, embedding_verdict as _ev
+    from discord_agent.context import best_embedding_match as _bem
+    from discord_agent.context import embedding_verdict as _ev
     _idx, _cos, _marg = _bem([1.0, 0.0], [[0.0, 1.0], [1.0, 0.0], [0.7, 0.7]])
     assert _idx == 1 and _cos == 1.0 and _marg > 0.29, (_idx, _cos, _marg)
     assert _bem([1.0, 0.0], []) == (-1, 0.0, 0.0)
