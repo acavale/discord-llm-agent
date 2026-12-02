@@ -7,6 +7,7 @@ loop and the rest of the app never change.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -94,11 +95,17 @@ async def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
     spec = REGISTRY.get(name)
     if not spec:
         return f"(unknown tool: {name})"
+    started = time.monotonic()
     try:
-        return await spec.handler(args or {}, ctx)
+        result = await spec.handler(args or {}, ctx)
     except Exception:  # noqa: BLE001
         logger.exception("tool %s failed", name)
         return f"(tool {name} failed)"
+    # Duration on every dispatch: when a run parks, the last tool line in the log names
+    # the tool it parked inside (a missing "done" after a long gap), instead of the log
+    # going silent between two llm call lines.
+    logger.info("tool %s done in %.1fs", name, time.monotonic() - started)
+    return result
 
 
 def enabled_from_config(cfg) -> set[str]:

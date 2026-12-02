@@ -100,12 +100,30 @@ _SCHEDULED_RUN_BUDGET = 2400
 
 async def _run_with_budget(coro, budget: float, label: str):
     """Await coro under a hard wall-clock budget. On timeout, log loudly and return None
-    instead of raising, so a stuck run ends as a visible failure, not a silent park."""
+    instead of raising, so a stuck run ends as a visible failure, not a silent park.
+
+    The run task is shielded on purpose: a plain wait_for cancels the task and then waits
+    for the cancellation to land, and a run parked inside a layer that swallows
+    CancelledError never lands it -- on 2026-12-02 a run sat 100 minutes past its budget
+    with not even the timeout error printed. Shielding lets the timeout fire regardless;
+    the parked frame is logged so the next hang names itself, and the corpse is cancelled
+    and left rather than awaited."""
+    task = asyncio.ensure_future(coro)
     try:
-        return await asyncio.wait_for(coro, timeout=budget)
+        return await asyncio.wait_for(asyncio.shield(task), timeout=budget)
     except (asyncio.TimeoutError, TimeoutError):
-        logger.error("schedule %s exceeded its %ss run budget; abandoning the run",
-                     label, int(budget))
+        parked = "stack unavailable"
+        try:
+            frames = task.get_stack(limit=8)
+            if frames:
+                last = frames[-1]
+                parked = (f"{last.f_code.co_filename.rsplit('/', 1)[-1]}:"
+                          f"{last.f_lineno} in {last.f_code.co_name}")
+        except Exception:  # noqa: BLE001 -- the log line matters, not this probe
+            pass
+        logger.error("schedule %s exceeded its %ss run budget; abandoning the run (parked: %s)",
+                     label, int(budget), parked)
+        task.cancel()
         return None
 
 # Directive appended to the poll_time schedule's instruction: the post is a native Discord

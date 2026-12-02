@@ -630,6 +630,22 @@ async def main() -> int:
     assert _appmod2._SCHEDULED_RUN_BUDGET >= 1200
     assert await _appmod2._run_with_budget(_fast_coro(), 5, "test") == "ok"
     assert await _appmod2._run_with_budget(_slow_coro(), 0.05, "test") is None
+
+    # A coroutine that swallows CancelledError and keeps waiting must still lose to the
+    # budget, promptly: a plain wait_for hangs forever in exactly that case, which is how
+    # a scheduled run sat 100 minutes past its budget on 2026-12-02 without even the
+    # timeout error reaching the log.
+    async def _stubborn_coro():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(30)
+        return "late"
+
+    import time as _time
+    _t0 = _time.monotonic()
+    assert await _appmod2._run_with_budget(_stubborn_coro(), 0.05, "test") is None
+    assert _time.monotonic() - _t0 < 5
     print("scheduled_outcome OK")
 
     # anti-repeat guard: a near-duplicate of a recent bot line (or one with just a number changed) is caught;
