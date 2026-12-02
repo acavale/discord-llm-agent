@@ -1206,7 +1206,8 @@ class DiscordAgent(discord.Client):
         return cid, system, [{"role": "user", "content": "Write your message now."}]
 
     async def _run_for_channel(self, channel, instruction: str, force_search: bool = False,
-                               temperature: float | None = None) -> str | None:
+                               temperature: float | None = None,
+                               timeout: float | None = None) -> str | None:
         """Single-shot post for a channel (schedules + inject): returns the text for the caller to send.
         force_search makes the model web_search before writing (info/news posts grounded in current facts)."""
         _cid, system, seed = self._post_context(channel, instruction)
@@ -1215,7 +1216,7 @@ class DiscordAgent(discord.Client):
         result = await agentmod.run(self.llm, system, seed, self.enabled_tools, ctx,
                                     allow_silence=False, max_rounds=self.max_rounds,
                                     force_first_tool=("web_search" if force_search else None),
-                                    temperature=temperature)
+                                    temperature=temperature, timeout=timeout)
         return result.text
 
     async def _chain_for_channel(self, channel, instruction: str, force_search: bool = False,
