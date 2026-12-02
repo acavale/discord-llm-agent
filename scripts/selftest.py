@@ -605,10 +605,15 @@ async def main() -> int:
     await _agentmod.run(_to2, "sys", [{"role": "user", "content": "hi"}], set(), None)
     assert _to2.timeouts and all(t is None for t in _to2.timeouts), _to2.timeouts
     assert _appmod2._SCHEDULED_TIMEOUT >= 900
-    # The scheduled call sites pass timeout= into _run_for_channel; its signature must accept
-    # it. (On 2026-12-01 it did not, and every scheduled post died with a TypeError all day.)
+    # Every function a scheduled call site passes timeout= into must accept it. (On
+    # 2026-12-01 _run_for_channel did not, and every scheduled post died with a TypeError
+    # all day; on 2026-12-02 _enforce_skeleton_variety did not, and any run that produced
+    # text died at the variety guard. Same miss, three layers — assert them all.)
     import inspect as _inspect
-    assert "timeout" in _inspect.signature(_appmod2.DiscordAgent._run_for_channel).parameters
+    for _fn in ("_run_for_channel", "_chain_for_channel", "_emit_chain",
+                "_enforce_skeleton_variety"):
+        assert "timeout" in _inspect.signature(
+            getattr(_appmod2.DiscordAgent, _fn)).parameters, _fn
     print("timeout_settings OK")
 
     # scheduled_outcome: the run-budget helper returns a finished coroutine's value, and a

@@ -637,7 +637,8 @@ class DiscordAgent(discord.Client):
     async def _emit_chain(self, channel, cid: str, system_first: str, messages_first: list[dict], *,
                           allow_silence: bool = False, consume_budget: bool = False,
                           force_first_tool: str | None = None, max_chain: int | None = None,
-                          temperature: float | None = None) -> str | None:
+                          temperature: float | None = None,
+                          timeout: float | None = None) -> str | None:
         """Send a response as a CHAIN of independent messages instead of one pre-split block. Each turn runs
         the agent (with its own tool calls), sends ONE message, records it, then asks decide_followup whether
         to send another, up to max_chain. After the first turn the system+messages are rebuilt from the live
@@ -664,6 +665,7 @@ class DiscordAgent(discord.Client):
                         max_rounds=self.max_rounds,
                         force_first_tool=(force_first_tool if first else None),
                         temperature=temperature,
+                        timeout=timeout,
                     )
                 clean = _strip_control_tokens(result.text or "")
                 if not clean:
@@ -1017,7 +1019,8 @@ class DiscordAgent(discord.Client):
     async def _enforce_skeleton_variety(self, label: str, store: list[str], save,
                                         drop: set[str], channel, sch: dict, instruction: str,
                                         text: str, force_search: bool,
-                                        temperature: float | None = None) -> str:
+                                        temperature: float | None = None,
+                                        timeout: float | None = None) -> str:
         """The skeleton guard, shared by every scheduled post type: if this post's skeleton
         matches one of the last 16 actually sent in its store, regenerate once with the repeated
         frame named; if the retry repeats a skeleton too, drop the post. Silence beats another
@@ -1031,7 +1034,7 @@ class DiscordAgent(discord.Client):
                 instruction + (f"\n\nYour draft opened with a frame you have already used: "
                                f"\"{skel}...\". Open a completely different way -- different first "
                                f"words, different shape, no version of that opening."),
-                force_search=force_search, temperature=temperature)
+                force_search=force_search, temperature=temperature, timeout=timeout)
             if not retry or self._violates_ban(retry):
                 logger.info("schedule %s %s retry unusable; skipping the post",
                             sch.get("id"), label)
@@ -1235,7 +1238,8 @@ class DiscordAgent(discord.Client):
         return result.text
 
     async def _chain_for_channel(self, channel, instruction: str, force_search: bool = False,
-                                 temperature: float | None = None) -> str | None:
+                                 temperature: float | None = None,
+                                 timeout: float | None = None) -> str | None:
         """Send-chain version of _run_for_channel (schedules/inject when send_chain is on): posts the seed as
         a chain that sends + records itself, serialized with conversational replies via the per-channel lock
         so the two can't interleave. Returns the last message sent (or None)."""
@@ -1243,7 +1247,7 @@ class DiscordAgent(discord.Client):
         async with self._locks[cid]:
             return await self._emit_chain(channel, cid, system, seed, allow_silence=False,
                                           force_first_tool=("web_search" if force_search else None),
-                                          temperature=temperature)
+                                          temperature=temperature, timeout=timeout)
 
     def _system_for(self, cid: str, channel, present: set | None = None) -> str:
         name = self.channel_names.get(cid) or getattr(channel, "name", "channel")
