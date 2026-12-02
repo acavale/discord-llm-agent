@@ -92,6 +92,21 @@ _CAPTURE_TEMPERATURE = 0.2
 # reply: the 300s client default ate the 2026-11-30 news digest on its third call (two search
 # rounds in, then a read timeout and silence). Scheduled runs only; replies keep the default.
 _SCHEDULED_TIMEOUT = 900
+# A scheduled run gets this much wall clock in total before it is abandoned with a loud log
+# line. Generous on purpose (a slow multi-round run is legitimate); the point is that a run
+# parked on a dead connection can no longer sit silent forever.
+_SCHEDULED_RUN_BUDGET = 2400
+
+
+async def _run_with_budget(coro, budget: float, label: str):
+    """Await coro under a hard wall-clock budget. On timeout, log loudly and return None
+    instead of raising, so a stuck run ends as a visible failure, not a silent park."""
+    try:
+        return await asyncio.wait_for(coro, timeout=budget)
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.error("schedule %s exceeded its %ss run budget; abandoning the run",
+                     label, int(budget))
+        return None
 
 # Directive appended to the poll_time schedule's instruction: the post is a native Discord
 # poll via the create_poll tool, not a text question.
@@ -1284,6 +1299,10 @@ class DiscordAgent(discord.Client):
         return bool(sch.get("chain", False))
 
     async def _on_schedule(self, sch: dict, match: dict | None = None) -> None:
+        await _run_with_budget(self._on_schedule_run(sch, match), _SCHEDULED_RUN_BUDGET,
+                               str(sch.get("id") or "?"))
+
+    async def _on_schedule_run(self, sch: dict, match: dict | None = None) -> None:
         channel = self.get_channel(int(sch.get("channel_id", 0) or 0))
         if channel is None:
             logger.warning("schedule %s: channel not found", sch.get("id"))
@@ -1328,6 +1347,17 @@ class DiscordAgent(discord.Client):
             return
         text = await self._run_for_channel(channel, instruction, force_search=force_search,
                                            temperature=_SCHEDULED_TEMPERATURE, timeout=_SCHEDULED_TIMEOUT)
+        if not text:
+            # An empty run used to end the schedule silently (a timeout or a hiccup in any
+            # round reads as no text). Retry once before giving up, and say so in the log.
+            logger.info("schedule %s produced no text; retrying once", sch.get("id"))
+            text = await self._run_for_channel(channel, instruction, force_search=force_search,
+                                               temperature=_SCHEDULED_TEMPERATURE,
+                                               timeout=_SCHEDULED_TIMEOUT)
+            if not text:
+                logger.info("schedule %s outcome: no text after the retry; skipping the post",
+                            sch.get("id"))
+                return
         offender = self._violates_ban(text or "")
         if offender:
             # Scheduled posts are unprompted, so silence is a perfectly fine outcome: retry once with the
@@ -1349,14 +1379,17 @@ class DiscordAgent(discord.Client):
             text = await self._enforce_greeting_variety(channel, sch, instruction, text, match,
                                                         force_search)
             if not text:
+                logger.info("schedule %s outcome: dropped by the variety guard", sch.get("id"))
                 return
         else:
             text = await self._enforce_post_variety(channel, sch, instruction, text,
                                                     force_search)
             if not text:
+                logger.info("schedule %s outcome: dropped by the variety guard", sch.get("id"))
                 return
         cid = str(channel.id)
         clean = await self._send_multi(channel, text)
+        logger.info("schedule %s outcome: posted %d chars", sch.get("id"), len(clean or ""))
         self.transcripts.add(cid, Entry(user="agent", content=clean, is_bot=True))
         if self.cfg.get("archive", "enabled", default=True):
             await asyncio.to_thread(self.msgstore.log, self.guild_id, cid, "agent", "agent", clean, "text", True)

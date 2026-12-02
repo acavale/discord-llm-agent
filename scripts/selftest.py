@@ -611,6 +611,22 @@ async def main() -> int:
     assert "timeout" in _inspect.signature(_appmod2.DiscordAgent._run_for_channel).parameters
     print("timeout_settings OK")
 
+    # scheduled_outcome: the run-budget helper returns a finished coroutine's value, and a
+    # coroutine that overruns a tiny budget comes back None with no raise, so a parked
+    # scheduled run ends as a logged failure instead of sitting silent. (Dec 1-2, 2026:
+    # scheduled posts vanished with no trace in the log.)
+    async def _fast_coro():
+        return "ok"
+
+    async def _slow_coro():
+        await asyncio.sleep(5)
+        return "late"
+
+    assert _appmod2._SCHEDULED_RUN_BUDGET >= 1200
+    assert await _appmod2._run_with_budget(_fast_coro(), 5, "test") == "ok"
+    assert await _appmod2._run_with_budget(_slow_coro(), 0.05, "test") is None
+    print("scheduled_outcome OK")
+
     # anti-repeat guard: a near-duplicate of a recent bot line (or one with just a number changed) is caught;
     # a genuinely new line passes. This is the code backstop against the local model's verbatim loop.
     c.transcripts.add("55", _Entry(user="agent", content="the cube grim is live in the game not just a vibe the unstable event starts in 45 minutes", is_bot=True))
