@@ -605,6 +605,10 @@ async def main() -> int:
     await _agentmod.run(_to2, "sys", [{"role": "user", "content": "hi"}], set(), None)
     assert _to2.timeouts and all(t is None for t in _to2.timeouts), _to2.timeouts
     assert _appmod2._SCHEDULED_TIMEOUT >= 900
+    # The scheduled call sites pass timeout= into _run_for_channel; its signature must accept
+    # it. (On 2026-12-01 it did not, and every scheduled post died with a TypeError all day.)
+    import inspect as _inspect
+    assert "timeout" in _inspect.signature(_appmod2.DiscordAgent._run_for_channel).parameters
     print("timeout_settings OK")
 
     # anti-repeat guard: a near-duplicate of a recent bot line (or one with just a number changed) is caught;
