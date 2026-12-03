@@ -27,6 +27,7 @@ from .context import (
     build_user_messages,
     embedding_verdict,
     find_anchor,
+    thread_state,
 )
 from .gate import Gate, RhythmBudget
 from .llm import LLM
@@ -598,6 +599,12 @@ class DiscordAgent(discord.Client):
             if entries:
                 logger.info("gate: ch%s trigger=#%s anchor=%s via=%s score=%.2f",
                             cid, entries[-1].seq, f"#{_aseq}" if _aseq else "none", _via, _score)
+                if _aseq is not None:  # shadow thread state: logged only, not in prompts yet
+                    _ts = thread_state(entries, _aseq)
+                    logger.info("thread-state: ch%s anchor=#%s participants=%d entities=%s open_q=%s",
+                                cid, _aseq, len(_ts["participants"]),
+                                ",".join(f"{t}@#{s}" for t, s in _ts["entities"]) or "-",
+                                f"#{_ts['open_question']}" if _ts["open_question"] else "none")
                 if _via == "abstain" and len(entries) >= 2 and not entries[-1].is_bot:
                     asyncio.create_task(self._gate_embed_shadow(cid, entries))
         except Exception:

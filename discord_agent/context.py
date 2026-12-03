@@ -258,6 +258,60 @@ def find_anchor(entries: list[Entry]) -> tuple[int | None, str, float]:
     return None, "abstain", 0.0
 
 
+def thread_state(entries: list[Entry], anchor_seq: int | None, cap: int = 12) -> dict:
+    """Structured state for the thread the gate anchored (Phase 5 item 4), maintained in
+    code and recomputed from the live buffer on every call: no model writes it, so its
+    facts cannot drift the way model-written summaries do, and it changes a little every
+    time a new line lands. The segment walks back from the anchor and stops after two
+    consecutive lines that share neither a speaker nor a content token with the segment
+    so far (an interleaved topic does not get absorbed). Returns a dict:
+      participants: segment speakers, first-appearance order
+      entities: up to 6 content tokens, each with the last seq it was mentioned at,
+        freshest first -- the dynamic topic memory: what the thread is about right now
+      open_question: seq of the latest '?' line no later segment line from a different
+        speaker follows, else None
+    An abstained gate (anchor None) returns the empty state."""
+    empty = {"participants": [], "entities": [], "open_question": None}
+    if anchor_seq is None:
+        return empty
+    idx = next((i for i, e in enumerate(entries) if e.seq == anchor_seq), None)
+    if idx is None:
+        return empty
+    speakers = {entries[idx].user}
+    toks = _content_tokens(entries[idx].content or "")
+    misses = 0
+    start = idx
+    for j in range(idx - 1, -1, -1):
+        e = entries[j]
+        etoks = _content_tokens(e.content or "")
+        if e.user in speakers or etoks & toks:
+            speakers.add(e.user)
+            toks |= etoks
+            misses = 0
+            start = j
+        else:
+            misses += 1
+            if misses >= 2:
+                break
+    seg = entries[start:][-cap:]
+    participants: list[str] = []
+    for e in seg:
+        if e.user not in participants:
+            participants.append(e.user)
+    last_mention: dict[str, int] = {}
+    counts: dict[str, int] = {}
+    for e in seg:
+        for t in _content_tokens(e.content or ""):
+            last_mention[t] = e.seq
+            counts[t] = counts.get(t, 0) + 1
+    entities = sorted(last_mention.items(), key=lambda kv: (kv[1], counts[kv[0]]), reverse=True)[:6]
+    open_q = None
+    for i, e in enumerate(seg):
+        if "?" in (e.content or "") and not any(o.user != e.user for o in seg[i + 1:]):
+            open_q = e.seq
+    return {"participants": participants, "entities": entities, "open_question": open_q}
+
+
 def best_embedding_match(vec: list[float], cand_vecs: list[list[float]]) -> tuple[int, float, float]:
     """(index, cosine, margin over the runner-up) of the closest candidate vector."""
     def _cos(a: list[float], b: list[float]) -> float:

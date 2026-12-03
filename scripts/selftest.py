@@ -1445,6 +1445,27 @@ async def main() -> int:
     assert _fa(_g6) == (1, "same_author", 1.0), _fa(_g6)
     print("continuation_gate OK")
 
+    # thread_state: code-maintained segment state around the gate's anchor -- segment
+    # stops at an interleaved topic, entities carry last-mention seqs, an unanswered
+    # question is flagged, and an abstained gate yields the empty state.
+    from discord_agent.context import thread_state as _tsf
+    _t = [_E2(seq=1, user="amy", content="lunch was great today everyone"),
+          _E2(seq=2, user="bob", content="totally separate note about weather"),
+          _E2(seq=3, user="kai", content="the steam machine storage is small"),
+          _E2(seq=4, user="amy", content="how much storage does it take?"),
+          _E2(seq=5, user="kai", content="2tb is not gonna be enough though")]
+    _st = _tsf(_t, 3)
+    assert _st["participants"] == ["kai", "amy"], _st
+    assert _st["entities"][0][1] == 5, _st  # freshest mentions first
+    assert ("storage", 4) in _st["entities"], _st
+    assert dict(_st["entities"]).get("steam") == 3, _st
+    assert _st["open_question"] is None, _st  # kai's line after amy's question answers it
+    _t2 = _t[:4]
+    assert _tsf(_t2, 3)["open_question"] == 4, _tsf(_t2, 3)
+    assert _tsf(_t, None) == {"participants": [], "entities": [], "open_question": None}
+    assert _tsf(_t, 99)["participants"] == []
+    print("thread_state OK")
+
     # embedding layer helpers: cosine best-match with margin, and the shadow verdict bands.
     from discord_agent.context import best_embedding_match as _bem
     from discord_agent.context import embedding_verdict as _ev
