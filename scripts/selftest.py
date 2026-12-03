@@ -1543,6 +1543,25 @@ async def main() -> int:
     ])
     assert _pdays["2026-01-04"] == {"post_guard_regenerations": 1, "post_guard_skips": 2,
                                     "guard_regenerations": 1}, _pdays["2026-01-04"]
+    _sdays = _lm.analyze_log([
+        _ll("2026-01-05 07:45:00,000", "Firing schedule good_morning"),
+        _ll("2026-01-05 07:52:00,000", "schedule good_morning outcome: posted 120 chars"),
+        _ll("2026-01-05 09:00:00,000", "Firing schedule activity_monitor"),
+        _ll("2026-01-05 09:05:00,000", "schedule activity_monitor produced no text; retrying once"),
+        _ll("2026-01-05 09:12:00,000", "schedule activity_monitor outcome: no text after the retry; skipping the post"),
+        _ll("2026-01-05 10:00:00,000", "Firing schedule weed_time"),
+        _ll("2026-01-05 10:06:00,000", "schedule weed_time outcome: dropped by the variety guard"),
+        _ll("2026-01-05 11:00:00,000", "Firing schedule digest"),
+        _ll("2026-01-05 11:41:00,000", "schedule digest exceeded its 2400s run budget; abandoning the run (parked: agent.py:100 in run)"),
+        _ll("2026-01-05 12:00:00,000", "gate: ch1 trigger=#4 anchor=#3 via=overlap score=0.50"),
+        _ll("2026-01-05 12:00:01,000", "thread-state: ch1 anchor=#3 participants=2 entities=storage@#4 open_q=none"),
+        _ll("2026-01-05 12:01:00,000", "schedule poll_time intent failed"),
+    ])
+    assert _sdays["2026-01-05"] == {"schedule_fires": 4, "schedule_posted": 1,
+                                    "schedule_no_text": 1, "schedule_dropped": 1,
+                                    "schedule_retries": 1, "schedule_budget_errors": 1,
+                                    "schedule_intent_failures": 1, "gate_lines": 1,
+                                    "thread_state_lines": 1}, _sdays["2026-01-05"]
     print("log_metrics OK")
 
     print(f"config: debounce={c.debounce_secs_default if hasattr(c,'debounce_secs_default') else cfg.get('chime_in','debounce_seconds',default='?')}"

@@ -7,6 +7,10 @@ The failure modes that matter for clanker-channel quality are all single log lin
   - max_tokens cap hits (a runaway generation truncated instead of timing out)
   - other LLM request failures, web_search failures
   - greeting-guard firings (regenerations and skipped posts)
+  - schedule accounting: fires vs outcomes (posted / no text / dropped by the variety
+    guard), no-text retries, intent failures, and run-budget abandonments -- a fire with
+    no outcome and no failure is a silent park, the failure mode of 2026-12-01/02
+  - shadow gate and thread-state lines (response-path traffic through the Phase 5 checks)
   - logins (restarts) and tracebacks
   - per-call LLM timing lines, folded into per-day call counts and average wall time / prompt size
   - prompt-part size lines, folded into per-day average system-prompt chars (total, member memory, background chatter)
@@ -40,6 +44,16 @@ _PATTERNS: list[tuple[str, tuple[str, ...]]] = [
     ("post_guard_skips", (" post retry repeated skeleton",)),
     ("post_guard_skips", (" post retry unusable",)),
     ("logins", ("Logged in as",)),
+    ("schedule_fires", ("Firing schedule",)),
+    ("schedule_posted", ("outcome: posted",)),
+    ("schedule_no_text", ("outcome: no text",)),
+    ("schedule_dropped", ("outcome: dropped",)),
+    ("schedule_retries", ("produced no text; retrying",)),
+    ("schedule_intent_failures", ("intent failed",)),
+    ("schedule_budget_errors", ("exceeded its", "run budget")),
+    ("gate_lines", ("gate: ch",)),
+    ("gate_embed_lines", ("gate-embed: ch",)),
+    ("thread_state_lines", ("thread-state: ch",)),
 ]
 
 
@@ -115,6 +129,9 @@ def main(argv: list[str]) -> int:
     metrics = ["llm_timeouts", "cap_hits", "llm_failures_other", "web_search_failures",
                "guard_regenerations", "guard_skips", "post_guard_regenerations",
                "post_guard_skips", "logins", "tracebacks",
+               "schedule_fires", "schedule_posted", "schedule_no_text", "schedule_dropped",
+               "schedule_retries", "schedule_intent_failures", "schedule_budget_errors",
+               "gate_lines", "gate_embed_lines", "thread_state_lines",
                "llm_calls", "llm_wall_avg_s", "llm_prompt_tokens_avg",
                "prompt_parts", "sys_chars_avg", "memory_chars_avg", "chatter_chars_avg"]
     print(f"{'day':<12}" + "".join(f"{m:>22}" for m in metrics))
