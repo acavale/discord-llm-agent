@@ -16,11 +16,18 @@ Scoring is marker-based and printed with the reply text so a human can overrule 
 thread A markers (steam/valve/console/512/handheld) with no distractor markers scores A.
 Runs the model at the production reply temperature. Writes nothing, changes nothing.
 
+Fidelity: replies go through the real reply path -- agent.run plus the single-message
+format directive _respond appends -- after a first version that called the model directly
+scored the easy fixture 0/3 against a verified 3/3 manual run (its outputs rambled like
+scheduled posts). Still simplified vs production: member-memory, quirks, and digest blocks
+are empty, and the message count is fixed at 1 where production samples 1-3.
+
 Usage: python scripts/scenario_check.py <path-to-config.yaml> [--runs N]
 """
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -28,13 +35,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import yaml  # noqa: E402
 
+from discord_agent import agent as agentmod  # noqa: E402
 from discord_agent.context import (  # noqa: E402
     Entry,
     Transcripts,
     build_system_prompt,
     build_user_messages,
 )
+from discord_agent.discord_app import DiscordAgent  # noqa: E402
 from discord_agent.llm import LLM  # noqa: E402
+from discord_agent.tools import ToolContext  # noqa: E402
 
 EASY = [
     ("rin", "valve finally showed the steam machine specs"),
@@ -113,18 +123,22 @@ def main(argv: list[str]) -> int:
         },
     )
     persona = _get(cfg, "persona", "system_prompt", default="You are a Discord agent.")
+    ctx = ToolContext(cfg=None, store=None, messages=None, member_memory=None,
+                      quirks=None, llm=llm)
     for name, fixture in (("easy", EASY), ("hard", HARD)):
         tr = Transcripts(maxlen=30)
         for user, text in fixture:
             tr.add("scenario", Entry(user=user, content=text))
         entries = tr.recent("scenario", 30)
         system = build_system_prompt(persona, "", "", "clanker-zoo", "")
-        messages = [{"role": "system", "content": system}] + build_user_messages(entries)
+        system += DiscordAgent._msg_count_directive(1)
+        user_msgs = build_user_messages(entries)
         hits = 0
         for i in range(runs):
-            out = llm.complete(messages, temperature=0.7)
-            text = (out.get("content") or "").strip()
-            v = verdict(text)
+            result = asyncio.run(agentmod.run(llm, system, user_msgs, set(), ctx,
+                                              allow_silence=False))
+            text = (result.text or "").strip()
+            v = verdict(text) if text else "silence"
             if v.startswith("A"):
                 hits += 1
             print(f"[{name} run {i + 1}] {v}: {text[:200]}")
