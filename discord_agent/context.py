@@ -304,7 +304,9 @@ def thread_state(entries: list[Entry], anchor_seq: int | None, cap: int = 12) ->
         for t in _content_tokens(e.content or ""):
             last_mention[t] = e.seq
             counts[t] = counts.get(t, 0) + 1
-    entities = sorted(last_mention.items(), key=lambda kv: (kv[1], counts[kv[0]]), reverse=True)[:6]
+    # Freshest first; ties break on the token itself so the order is deterministic
+    # (set iteration order upstream is not).
+    entities = sorted(last_mention.items(), key=lambda kv: (-kv[1], -counts[kv[0]], kv[0]))[:6]
     open_q = None
     for i, e in enumerate(seg):
         if "?" in (e.content or "") and not any(o.user != e.user for o in seg[i + 1:]):
