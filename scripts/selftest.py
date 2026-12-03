@@ -1458,7 +1458,7 @@ async def main() -> int:
     assert _st["participants"] == ["kai", "amy"], _st
     assert _st["entities"][0][1] == 5, _st  # freshest mentions first
     assert ("storage", 4) in _st["entities"], _st
-    assert dict(_st["entities"]).get("steam") == 3, _st
+    assert dict(_st["entities"]).get("machine") == 3, _st
     assert _st["open_question"] is None, _st  # kai's line after amy's question answers it
     _t2 = _t[:4]
     assert _tsf(_t2, 3)["open_question"] == 4, _tsf(_t2, 3)
