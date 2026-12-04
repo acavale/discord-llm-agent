@@ -34,6 +34,8 @@ from discord_agent.context import (  # noqa: E402
     Transcripts,
     build_system_prompt,
     build_user_messages,
+    find_anchor,
+    thread_state_block,
 )
 from discord_agent.discord_app import DiscordAgent  # noqa: E402
 from discord_agent.llm import LLM  # noqa: E402
@@ -212,7 +214,8 @@ _TIME_RE = re.compile(r"\b\d{1,2}:\d{2}\s?(AM|PM|am|pm)\b")
 _DATE_RE = re.compile(r"\b(January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}, \d{4}\b")
 
 
-def _reply(llm, ctx, persona, lines, guard_extra: str = "", strip_time: bool = False) -> str:
+def _reply(llm, ctx, persona, lines, guard_extra: str = "", strip_time: bool = False,
+           state_block: bool = False) -> str:
     tr = Transcripts(maxlen=30)
     for user, text in lines:
         tr.add("scenario", Entry(user=user, content=text))
@@ -223,6 +226,12 @@ def _reply(llm, ctx, persona, lines, guard_extra: str = "", strip_time: bool = F
         system = _DATE_RE.sub("today", system)
     if guard_extra:
         system += "\n\n" + guard_extra
+    if state_block:
+        _aseq, _via, _score = find_anchor(entries)
+        if _aseq is not None:
+            _block = thread_state_block(entries, _aseq)
+            if _block:
+                system += "\n\n" + _block
     system += DiscordAgent._msg_count_directive(1)
     user_msgs = build_user_messages(entries)
     result = asyncio.run(agentmod.run(llm, system, user_msgs, set(), ctx,
@@ -245,6 +254,7 @@ def main(argv: list[str]) -> int:
     if "--guard-extra" in argv:
         guard_extra = Path(argv[argv.index("--guard-extra") + 1]).read_text(encoding="utf-8")
     strip_time = "--strip-time" in argv
+    state_block = "--state-block" in argv
     note_mode = "--note-mode" in argv
     fixtures_path = None
     if "--fixtures" in argv:
@@ -270,7 +280,7 @@ def main(argv: list[str]) -> int:
         print("== A. attribution")
         for name, lines, scorer in ATTRIBUTION:
             for i in range(runs):
-                text = _reply(llm, ctx, persona, lines, guard_extra, strip_time)
+                text = _reply(llm, ctx, persona, lines, guard_extra, strip_time, state_block=state_block)
                 tags = scorer(text) if text else ["silence"]
                 print(f"[A {name} {i + 1}] {' '.join(tags)}: {text[:280]}")
     if only in (None, "b"):
@@ -280,7 +290,7 @@ def main(argv: list[str]) -> int:
             if note_mode and name in _CODE_NOTES:
                 eff_guard = _CODE_NOTES[name]
             for i in range(runs):
-                text = _reply(llm, ctx, persona, lines, eff_guard, strip_time)
+                text = _reply(llm, ctx, persona, lines, eff_guard, strip_time, state_block=state_block)
                 tags = scorer(text) if text else ["silence"]
                 print(f"[B {name} {i + 1}] {' '.join(tags)}: {text[:280]}")
     if only in (None, "c"):
@@ -288,7 +298,7 @@ def main(argv: list[str]) -> int:
         for name, trigger in VOICE_TRIGGERS:
             for i in range(3):
                 text = _reply(llm, ctx, persona, VOICE_BASE + [("vex", trigger)],
-                              guard_extra, strip_time)
+                              guard_extra, strip_time, state_block=state_block)
                 print(f"[C {name} {i + 1}] {voice_stats(text)}: {text[:280]}")
     if fixtures_path:
         import json as _json
@@ -297,7 +307,7 @@ def main(argv: list[str]) -> int:
         for fx in fixtures:
             lines = [(u, t) for u, t in fx["lines"]]
             for i in range(3):
-                text = _reply(llm, ctx, persona, lines, guard_extra, strip_time)
+                text = _reply(llm, ctx, persona, lines, guard_extra, strip_time, state_block=state_block)
                 print(f"[R {fx['name']} {i + 1}]: {text[:400]}")
     return 0
 

@@ -1486,6 +1486,22 @@ async def main() -> int:
     assert _vk("the final is next tuesday, be ready", _vp) == ["time"]
     print("draft_validation OK")
 
+    # thread_state_block: the rendered prompt form of the code-computed thread state.
+    from discord_agent.context import thread_state_block as _tsb
+    _tb = [_E2(seq=1, user="amy", content="lunch was great today everyone"),
+           _E2(seq=2, user="bob", content="totally separate note about weather"),
+           _E2(seq=3, user="kai", content="the steam machine storage is small"),
+           _E2(seq=4, user="amy", content="how much storage does it take?"),
+           _E2(seq=5, user="kai", content="2tb is not gonna be enough though")]
+    _block = _tsb(_tb, 3)
+    assert "participants: kai, amy" in _block, _block
+    assert "storage (#4)" in _block, _block
+    assert "open question" not in _block, _block  # kai's line after amy's question answers it
+    _block2 = _tsb(_tb[:4], 3)
+    assert "open question" in _block2 and "#4" in _block2, _block2
+    assert _tsb(_tb, None) == ""
+    print("thread_state_block OK")
+
     # embedding layer helpers: cosine best-match with margin, and the shadow verdict bands.
     from discord_agent.context import best_embedding_match as _bem
     from discord_agent.context import embedding_verdict as _ev

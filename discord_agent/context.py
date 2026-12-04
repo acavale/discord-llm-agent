@@ -314,6 +314,30 @@ def thread_state(entries: list[Entry], anchor_seq: int | None, cap: int = 12) ->
     return {"participants": participants, "entities": entities, "open_question": open_q}
 
 
+def thread_state_block(entries: list[Entry], anchor_seq: int | None) -> str:
+    """Render thread_state as a compact prompt block: code-computed facts about the
+    thread the newest line continues, so the model reads the thread's participants,
+    current topics, and open question instead of reconstructing them from the flat
+    transcript. Deterministic for the same entries. Empty string when the gate
+    abstained or the state is empty."""
+    st = thread_state(entries, anchor_seq)
+    if not st["participants"]:
+        return ""
+    lines = ["Thread state (computed from the transcript; these facts are settled):",
+             f"- the newest line continues the thread at #{anchor_seq}",
+             "- participants: " + ", ".join(st["participants"])]
+    if st["entities"]:
+        lines.append("- current topics: " + ", ".join(f"{t} (#{s})" for t, s in st["entities"]))
+    if st["open_question"] is not None:
+        q = next((e for e in entries if e.seq == st["open_question"]), None)
+        if q is not None:
+            text = (q.content or "").strip().replace("\n", " ")
+            if len(text) > 90:
+                text = text[:87] + "..."
+            lines.append(f"- open question, still unanswered: #{q.seq} {q.user}: \"{text}\"")
+    return "\n".join(lines)
+
+
 def best_embedding_match(vec: list[float], cand_vecs: list[list[float]]) -> tuple[int, float, float]:
     """(index, cosine, margin over the runner-up) of the closest candidate vector."""
     def _cos(a: list[float], b: list[float]) -> float:

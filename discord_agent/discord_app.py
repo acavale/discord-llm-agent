@@ -28,6 +28,7 @@ from .context import (
     embedding_verdict,
     find_anchor,
     thread_state,
+    thread_state_block,
 )
 from .gate import Gate, RhythmBudget
 from .llm import LLM
@@ -289,6 +290,7 @@ class DiscordAgent(discord.Client):
             _w.append(0.0)
         self.msg_count_weights = _w if sum(_w) > 0 else [0.5, 0.35, 0.15]  # weights for 1/2/3-message replies
         self.chain_enabled = bool(cfg.get("context", "send_chain", default=False))  # step 3 switches paths to it
+        self.state_block_enabled = bool(cfg.get("grounding", "state_block", default=False))
         self.chain_max = max(int(cfg.get("context", "send_chain_max", default=3)), 1)  # hard cap per send-chain
         # Post-chain reflection: after a real conversation, sometimes learn durable member facts from it.
         self.reflect_enabled = bool(cfg.get("context", "reflect_after_chat", default=True))
@@ -595,6 +597,7 @@ class DiscordAgent(discord.Client):
     # ---------- the shared response path ----------
     async def _respond(self, channel, cid: str, allow_silence: bool, consume_budget: bool = False) -> None:
         entries = self.transcripts.recent(cid, self.transcript_n)
+        _state_block = ""
         try:  # shadow continuation gate: classify only, never affects the prompt yet
             _aseq, _via, _score = find_anchor(entries)
             if entries:
@@ -606,18 +609,24 @@ class DiscordAgent(discord.Client):
                                 cid, _aseq, len(_ts["participants"]),
                                 ",".join(f"{t}@#{s}" for t, s in _ts["entities"]) or "-",
                                 f"#{_ts['open_question']}" if _ts["open_question"] else "none")
+                    if self.state_block_enabled:
+                        _state_block = thread_state_block(entries, _aseq)
                 if _via == "abstain" and len(entries) >= 2 and not entries[-1].is_bot:
                     asyncio.create_task(self._gate_embed_shadow(cid, entries))
         except Exception:
             pass
         if self.chain_enabled:
             system = self._system_for(cid, channel, self._present_users(cid))
+            if _state_block:
+                system += "\n\n" + _state_block
             user_msgs = build_user_messages(entries)
             await self._emit_chain(channel, cid, system, user_msgs,
                                    allow_silence=allow_silence, consume_budget=consume_budget)
             self._maybe_reflect(cid)
             return
         system = self._system_for(cid, channel, self._present_users(cid))
+        if _state_block:
+            system += "\n\n" + _state_block
         target = random.choices([1, 2, 3], weights=self.msg_count_weights, k=1)[0]
         system += self._msg_count_directive(target)
         user_msgs = build_user_messages(entries)
