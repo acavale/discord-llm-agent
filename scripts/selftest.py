@@ -564,6 +564,34 @@ async def main() -> int:
     assert _res.text == "done searching", _res.text
     print("search_cap OK")
 
+    # recall cap: same backstop shape as search. A model that recalls whenever allowed gets one
+    # archive look per turn, then recall leaves the toolset and it must answer.
+    from discord_agent.agent import _RECALL_CAP
+
+    class _RecallLLM:
+        def complete(self, messages, tools=None, temperature=None, tool_choice="auto", timeout=None):
+            names = {t.get("function", {}).get("name") for t in (tools or [])}
+            if "recall" in names:
+                return {"content": "", "tool_calls": [{"id": "", "name": "recall", "arguments": {"query": "x"}}]}
+            return {"content": "done recalling", "tool_calls": []}
+
+    _recall_calls = []
+    _orig_dispatch2 = _agentmod.toolreg.dispatch
+
+    async def _fake_dispatch2(name, args, ctx):
+        _recall_calls.append(name)
+        return "no results"
+
+    _agentmod.toolreg.dispatch = _fake_dispatch2
+    try:
+        _res2 = await _agentmod.run(_RecallLLM(), "sys", [{"role": "user", "content": "hi"}],
+                                    {"recall"}, None, allow_silence=False, max_rounds=6)
+    finally:
+        _agentmod.toolreg.dispatch = _orig_dispatch2
+    assert _recall_calls.count("recall") == _RECALL_CAP, _recall_calls
+    assert _res2.text == "done recalling", _res2.text
+    print("recall_cap OK")
+
     # temperature_settings: agent.run threads its temperature argument into every complete
     # call (rounds and the forced final answer); without one, calls see None (instance
     # default). The scheduled/capture constants bracket the default: livelier for scheduled

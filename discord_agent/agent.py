@@ -46,6 +46,10 @@ def _is_silence(text: str) -> bool:
 # toolset for the rest of the turn so it must answer with what it has.
 _SEARCH_CAP = 2
 
+# Same shape for recall: one archive look per turn. The first search's results stay in context for the
+# answer round; extra rounds are a full LLM call each and mostly re-ask the same archive.
+_RECALL_CAP = 1
+
 
 @dataclass
 class AgentResult:
@@ -93,6 +97,7 @@ async def run(
         schema_list = schema_list + [_STAY_QUIET_SCHEMA]
 
     searches = 0
+    recalls = 0
     for _round in range(max_rounds):
         # Optionally force a specific tool on the FIRST round (e.g. make info/news posts web_search before
         # writing), then let the model decide for the rest.
@@ -120,12 +125,20 @@ async def run(
                                   "content": "(search budget for this turn is used up; answer with what you have)"})
                     continue
                 searches += 1
+            if tc["name"] == "recall":
+                if recalls >= _RECALL_CAP:
+                    convo.append({"role": "tool", "tool_call_id": tc["id"] or tc["name"],
+                                  "content": "(recall budget for this turn is used up; answer with what you have)"})
+                    continue
+                recalls += 1
             result = await toolreg.dispatch(tc["name"], tc["arguments"], ctx)
             convo.append({"role": "tool", "tool_call_id": tc["id"] or tc["name"], "content": result})
         # Backstop against search spirals: once the per-turn search budget is spent, drop web_search from
         # the toolset so the model physically can't search again and must answer with what it has.
         if searches >= _SEARCH_CAP and schema_list:
             schema_list = [s for s in schema_list if s.get("function", {}).get("name") != "web_search"]
+        if recalls >= _RECALL_CAP and schema_list:
+            schema_list = [s for s in schema_list if s.get("function", {}).get("name") != "recall"]
 
     # Out of tool rounds: force a final answer with no tools.
     resp = await asyncio.to_thread(llm.complete, convo, None, temperature, timeout=timeout)
