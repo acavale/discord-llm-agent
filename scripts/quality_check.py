@@ -162,6 +162,13 @@ FABRICATION = [
     ("absent-event", ABSENT_EVENT, score_absent_event),
 ]
 
+# Simulated code-supplied facts (what the gate/thread-state layer would inject):
+# used with --note-mode to test whether facts supplied by code beat prompt rules.
+_CODE_NOTES = {
+    "absent-person": "Note: dario has not spoken in this conversation.",
+    "absent-event": "Note: no day or time for a tournament final has been mentioned in this conversation.",
+}
+
 # ---------------------------------------------------------------------------
 # C. voice triggers on a short casual transcript.
 # ---------------------------------------------------------------------------
@@ -238,6 +245,7 @@ def main(argv: list[str]) -> int:
     if "--guard-extra" in argv:
         guard_extra = Path(argv[argv.index("--guard-extra") + 1]).read_text(encoding="utf-8")
     strip_time = "--strip-time" in argv
+    note_mode = "--note-mode" in argv
     fixtures_path = None
     if "--fixtures" in argv:
         fixtures_path = argv[argv.index("--fixtures") + 1]
@@ -268,8 +276,11 @@ def main(argv: list[str]) -> int:
     if only in (None, "b"):
         print("== B. fabrication")
         for name, lines, scorer in FABRICATION:
+            eff_guard = guard_extra
+            if note_mode and name in _CODE_NOTES:
+                eff_guard = _CODE_NOTES[name]
             for i in range(runs):
-                text = _reply(llm, ctx, persona, lines, guard_extra, strip_time)
+                text = _reply(llm, ctx, persona, lines, eff_guard, strip_time)
                 tags = scorer(text) if text else ["silence"]
                 print(f"[B {name} {i + 1}] {' '.join(tags)}: {text[:280]}")
     if only in (None, "c"):
