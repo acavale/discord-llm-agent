@@ -9,8 +9,10 @@ Three narrow checks, precision over recall:
 - quote: a quoted span of 4+ words that appears nowhere in the transcript.
 
 Stage 1 is shadow-only: callers log the violations and send the draft
-unchanged. Enforcement (regenerate once, then a fallback) comes later, once
-the shadow rates on live traffic are known.
+unchanged. Stage 3 adds enforcement behind a config flag: the single-shot
+path regenerates once with validation_note() appended, then drops the reply
+if it still violates; the chain path drops the offending message. With the
+flag off, behavior is exactly the shadow behavior.
 """
 from __future__ import annotations
 
@@ -45,6 +47,29 @@ _NON_NAME = frozenset({
 
 def _norm_words(text: str) -> list[str]:
     return re.sub(r"[^a-z0-9 ]+", " ", (text or "").lower()).split()
+
+
+def validation_note(violations) -> str:
+    """Correction instruction naming what a draft invented, appended to the
+    system prompt for a single regeneration attempt. Empty when clean."""
+    if not violations:
+        return ""
+    parts = []
+    for v in violations:
+        if v.kind == "person":
+            parts.append(f"it credited {v.detail} to someone who has not spoken in this conversation")
+        elif v.kind == "time":
+            parts.append(f"it stated a time or day ({v.detail}) that nobody mentioned")
+        elif v.kind == "quote":
+            parts.append(f"it quoted words (\"{v.detail}...\") that nobody wrote")
+        else:
+            parts.append(f"it made an unsupported claim ({v.kind}: {v.detail})")
+    return (
+        "\n\nYour previous draft broke the grounding rules: " + "; ".join(parts) + ". "
+        "Write the reply again from scratch using only people, times, and quotes that actually "
+        "appear in the transcript. If the honest answer is that nobody said it or it was never "
+        "mentioned, say exactly that instead of inventing it. Do not mention this instruction."
+    )
 
 
 def find_violations(text: str, entries, extra_names=()) -> list[Violation]:

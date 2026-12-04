@@ -36,7 +36,7 @@ from .memory import MemberMemory, Quirks
 from .messages import Messages
 from .scheduler import Scheduler
 from .tools import ToolContext
-from .validate import find_violations
+from .validate import find_violations, validation_note
 
 logger = logging.getLogger(__name__)
 
@@ -291,6 +291,7 @@ class DiscordAgent(discord.Client):
         self.msg_count_weights = _w if sum(_w) > 0 else [0.5, 0.35, 0.15]  # weights for 1/2/3-message replies
         self.chain_enabled = bool(cfg.get("context", "send_chain", default=False))  # step 3 switches paths to it
         self.state_block_enabled = bool(cfg.get("grounding", "state_block", default=False))
+        self.validation_enforced = bool(cfg.get("grounding", "enforce_validation", default=False))
         self.chain_max = max(int(cfg.get("context", "send_chain_max", default=3)), 1)  # hard cap per send-chain
         # Post-chain reflection: after a real conversation, sometimes learn durable member facts from it.
         self.reflect_enabled = bool(cfg.get("context", "reflect_after_chat", default=True))
@@ -658,11 +659,32 @@ class DiscordAgent(discord.Client):
         if self._echoes_human(cid, result.text):
             logger.info("ch%s suppressed a reply that parroted a human line verbatim", cid)
             return
-        try:  # shadow draft validation: log invented people/times/quotes; never blocks the send
-            for _v in find_violations(result.text, entries, extra_names=self.name_aliases):
+        _violations = self._violations_for(result.text, entries)
+        for _v in _violations:
+            logger.info("validate: ch%s kind=%s detail=%s", cid, _v.kind, _v.detail)
+        if _violations and self.validation_enforced:
+            # Enforcement (Phase 5 stage 3): regenerate ONCE with the violations named, the same
+            # shape as the ban pass above. A retry that still invents, or trips a send guard, is
+            # dropped: silence over a confident fabrication.
+            logger.info("validate-enforce: ch%s action=regen kinds=%s",
+                        cid, ",".join(sorted({v.kind for v in _violations})))
+            async with channel.typing():
+                result = await agentmod.run(self.llm, system + validation_note(_violations), user_msgs,
+                                            self.enabled_tools, ctx, allow_silence=allow_silence,
+                                            max_rounds=self.max_rounds)
+            if not result.text:
+                return
+            if (self._violates_ban(result.text) or self._too_repetitive(cid, result.text)
+                    or self._echoes_human(cid, result.text)):
+                logger.info("validate-enforce: ch%s action=dropped reason=guard", cid)
+                return
+            _retry_violations = self._violations_for(result.text, entries)
+            for _v in _retry_violations:
                 logger.info("validate: ch%s kind=%s detail=%s", cid, _v.kind, _v.detail)
-        except Exception:
-            pass
+            if _retry_violations:
+                logger.info("validate-enforce: ch%s action=dropped kinds=%s",
+                            cid, ",".join(sorted({v.kind for v in _retry_violations})))
+                return
         clean = await self._send_multi(channel, result.text, cap=target)
         if consume_budget:
             self.budget.record_speak(cid)
@@ -715,12 +737,16 @@ class DiscordAgent(discord.Client):
                     break
                 if not first:  # brief human-like beat before a follow-up lands
                     await asyncio.sleep(min(1.5, 0.5 + len(clean) / 220))
-                try:  # shadow draft validation, same as the single-shot path
-                    for _v in find_violations(clean, self.transcripts.recent(cid, self.transcript_n),
-                                              extra_names=self.name_aliases):
-                        logger.info("validate: ch%s kind=%s detail=%s", cid, _v.kind, _v.detail)
-                except Exception:
-                    pass
+                _violations = self._violations_for(clean, self.transcripts.recent(cid, self.transcript_n))
+                for _v in _violations:
+                    logger.info("validate: ch%s kind=%s detail=%s", cid, _v.kind, _v.detail)
+                if _violations and self.validation_enforced:
+                    # Chain path, stage 3 v1: drop the offending message and end the chain.
+                    # (Regeneration lives on the single-shot path; the chain rebuilds its
+                    # context every turn, so a dropped turn is the clean equivalent here.)
+                    logger.info("validate-enforce: ch%s action=dropped kinds=%s",
+                                cid, ",".join(sorted({v.kind for v in _violations})))
+                    break
                 await self._send(channel, clean)
                 self.transcripts.add(cid, Entry(user="agent", content=clean, is_bot=True))
                 if (getattr(channel, "guild", None) is not None
@@ -791,6 +817,13 @@ class DiscordAgent(discord.Client):
         if not last_human:
             return ""
         return question_directive_block(last_human.content or "")
+
+    def _violations_for(self, text: str, entries) -> list:
+        """Draft-validation violations in `text` against `entries`; never raises."""
+        try:
+            return find_violations(text, entries, extra_names=self.name_aliases)
+        except Exception:
+            return []
 
     def _violates_ban(self, text: str) -> str | None:
         """First permanently-banned phrase present in `text`, or None.

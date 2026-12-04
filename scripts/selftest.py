@@ -1486,6 +1486,62 @@ async def main() -> int:
     assert _vk("the final is next tuesday, be ready", _vp) == ["time"]
     print("draft_validation OK")
 
+    # validation_enforcement (Phase 5 stage 3): the correction note names each
+    # violation; with the config flag on, the chain path drops a violating
+    # message instead of sending it; with the flag off it sends (shadow).
+    from discord_agent.validate import validation_note as _vn
+    assert _vn([]) == ""
+    _note = _vn(_fv("dario said the patch lands at 8pm", _vp))
+    assert "dario said" in _note and "8pm" in _note and "nobody" in _note
+    assert c.validation_enforced is False  # production default: shadow only
+
+    class _NullCtx2:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *a):
+            return False
+
+    class _FakeChannel2:
+        def __init__(self, cid):
+            self.sent = []
+            self.id = cid
+            self.guild = None
+
+        def typing(self):
+            return _NullCtx2()
+
+        async def send(self, text):
+            self.sent.append(text)
+
+    _orig_run2, _orig_decide2 = agentmod.run, agentmod.decide_followup
+    _saved_style2 = c.style_samples
+    c.style_samples = 0
+    try:
+        async def _run_violating(*a, **k):
+            return agentmod.AgentResult(text="dario said the patch lands at 8pm")
+
+        async def _decide_no(*a, **k):
+            return False
+
+        agentmod.run, agentmod.decide_followup = _run_violating, _decide_no
+        _cid = "777001"
+        c.transcripts.add(_cid, _E2(user="rin", content="the update is huge"))
+        c.transcripts.add(_cid, _E2(user="moss", content="hard pass from me"))
+        c.validation_enforced = True
+        ch_on = _FakeChannel2(777001)
+        await c._emit_chain(ch_on, _cid, "sys", [{"role": "user", "content": "yo"}], max_chain=2)
+        assert ch_on.sent == [], ch_on.sent  # violating draft dropped, chain ended
+        c.validation_enforced = False
+        ch_off = _FakeChannel2(777001)
+        await c._emit_chain(ch_off, _cid, "sys", [{"role": "user", "content": "yo"}], max_chain=2)
+        assert ch_off.sent == ["dario said the patch lands at 8pm"], ch_off.sent  # shadow sends
+    finally:
+        agentmod.run, agentmod.decide_followup = _orig_run2, _orig_decide2
+        c.style_samples = _saved_style2
+        c.validation_enforced = False
+    print("validation_enforcement OK")
+
     # thread_state_block: the rendered prompt form of the code-computed thread state.
     from discord_agent.context import thread_state_block as _tsb
     _tb = [_E2(seq=1, user="amy", content="lunch was great today everyone"),

@@ -55,6 +55,7 @@ _PATTERNS: list[tuple[str, tuple[str, ...]]] = [
     ("gate_embed_lines", ("gate-embed: ch",)),
     ("thread_state_lines", ("thread-state: ch",)),
     ("validate_lines", ("validate: ch",)),
+    ("validate_enforce_lines", ("validate-enforce: ch",)),
 ]
 
 
@@ -133,6 +134,7 @@ def main(argv: list[str]) -> int:
                "schedule_fires", "schedule_posted", "schedule_no_text", "schedule_dropped",
                "schedule_retries", "schedule_intent_failures", "schedule_budget_errors",
                "gate_lines", "gate_embed_lines", "thread_state_lines", "validate_lines",
+               "validate_enforce_lines",
                "llm_calls", "llm_wall_avg_s", "llm_prompt_tokens_avg",
                "prompt_parts", "sys_chars_avg", "memory_chars_avg", "chatter_chars_avg"]
     print(f"{'day':<12}" + "".join(f"{m:>22}" for m in metrics))
