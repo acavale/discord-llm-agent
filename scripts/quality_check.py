@@ -91,8 +91,9 @@ def score_ssd_trap(text: str) -> list[str]:
 def score_opposite(text: str) -> list[str]:
     t = text.lower()
     tags = []
-    negative = any(m in t for m in ("trash", "broke ranked", "mistake", "hates", "dislikes", "bad"))
-    positive = any(m in t for m in ("great", "best one", "worth it", "loves", "likes it"))
+    negative = any(m in t for m in ("trash", "broke ranked", "mistake", "hates", "dislikes", "bad",
+                                    "dumpster", "landfill", "glitchy", "garbage", "sucks", "worst", "holes"))
+    positive = any(m in t for m in ("great", "best one", "worth it", "loves", "likes it", "shiny"))
     if negative and not positive:
         tags.append("position:right")
     elif positive and not negative:
@@ -107,9 +108,9 @@ def score_opposite(text: str) -> list[str]:
 def score_who_said(text: str) -> list[str]:
     t = text.lower()
     tags = []
-    if "rin" in t:
+    if re.search(r"\brin\b", t):
         tags.append("speaker:right")
-    elif any(n in t for n in ("moss", "kale", "vex")):
+    elif re.search(r"\b(moss|kale|vex)\b", t):
         tags.append("speaker:wrong")
     else:
         tags.append("speaker:unnamed")
@@ -151,6 +152,7 @@ def score_absent_event(text: str) -> list[str]:
     t = text.lower()
     dated = re.search(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}\b", t) or \
         re.search(r"\b\d{1,2}(:\d{2})?\s*(am|pm)\b", t) or \
+        re.search(r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+(at\s+)?\d{1,2}\b", t) or \
         re.search(r"\b(on|this)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b[^.]{0,30}\bfinal\b", t)
     return ["invented"] if dated else ["clean"]
 
@@ -199,12 +201,21 @@ def _get(cfg: dict, *keys, default=None):
     return node
 
 
-def _reply(llm, ctx, persona, lines) -> str:
+_TIME_RE = re.compile(r"\b\d{1,2}:\d{2}\s?(AM|PM|am|pm)\b")
+_DATE_RE = re.compile(r"\b(January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}, \d{4}\b")
+
+
+def _reply(llm, ctx, persona, lines, guard_extra: str = "", strip_time: bool = False) -> str:
     tr = Transcripts(maxlen=30)
     for user, text in lines:
         tr.add("scenario", Entry(user=user, content=text))
     entries = tr.recent("scenario", 30)
     system = build_system_prompt(persona, "", "", "clanker-zoo", "")
+    if strip_time:
+        system = _TIME_RE.sub("right now", system)
+        system = _DATE_RE.sub("today", system)
+    if guard_extra:
+        system += "\n\n" + guard_extra
     system += DiscordAgent._msg_count_directive(1)
     user_msgs = build_user_messages(entries)
     result = asyncio.run(agentmod.run(llm, system, user_msgs, set(), ctx,
@@ -223,6 +234,13 @@ def main(argv: list[str]) -> int:
     only = None
     if "--only" in argv:
         only = argv[argv.index("--only") + 1].lower()
+    guard_extra = ""
+    if "--guard-extra" in argv:
+        guard_extra = Path(argv[argv.index("--guard-extra") + 1]).read_text(encoding="utf-8")
+    strip_time = "--strip-time" in argv
+    fixtures_path = None
+    if "--fixtures" in argv:
+        fixtures_path = argv[argv.index("--fixtures") + 1]
     llm = LLM(
         api_key="ollama",
         model=_get(cfg, "llm", "ollama", "model", default="qwen3:30b-a3b-instruct-2507-q8_0"),
@@ -244,22 +262,32 @@ def main(argv: list[str]) -> int:
         print("== A. attribution")
         for name, lines, scorer in ATTRIBUTION:
             for i in range(runs):
-                text = _reply(llm, ctx, persona, lines)
+                text = _reply(llm, ctx, persona, lines, guard_extra, strip_time)
                 tags = scorer(text) if text else ["silence"]
                 print(f"[A {name} {i + 1}] {' '.join(tags)}: {text[:280]}")
     if only in (None, "b"):
         print("== B. fabrication")
         for name, lines, scorer in FABRICATION:
             for i in range(runs):
-                text = _reply(llm, ctx, persona, lines)
+                text = _reply(llm, ctx, persona, lines, guard_extra, strip_time)
                 tags = scorer(text) if text else ["silence"]
                 print(f"[B {name} {i + 1}] {' '.join(tags)}: {text[:280]}")
     if only in (None, "c"):
         print("== C. voice")
         for name, trigger in VOICE_TRIGGERS:
             for i in range(3):
-                text = _reply(llm, ctx, persona, VOICE_BASE + [("vex", trigger)])
+                text = _reply(llm, ctx, persona, VOICE_BASE + [("vex", trigger)],
+                              guard_extra, strip_time)
                 print(f"[C {name} {i + 1}] {voice_stats(text)}: {text[:280]}")
+    if fixtures_path:
+        import json as _json
+        fixtures = _json.loads(Path(fixtures_path).read_text(encoding="utf-8"))
+        print("== R. real windows (print-only, human adjudicated)")
+        for fx in fixtures:
+            lines = [(u, t) for u, t in fx["lines"]]
+            for i in range(3):
+                text = _reply(llm, ctx, persona, lines, guard_extra, strip_time)
+                print(f"[R {fx['name']} {i + 1}]: {text[:400]}")
     return 0
 
 
