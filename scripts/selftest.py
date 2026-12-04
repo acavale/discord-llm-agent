@@ -1466,6 +1466,26 @@ async def main() -> int:
     assert _tsf(_t, 99)["participants"] == []
     print("thread_state OK")
 
+    # draft_validation: deterministic scan of a reply draft for invented people,
+    # times, and quotes, against the transcript it was generated from.
+    from discord_agent.validate import find_violations as _fv
+    _ve = [_E2(seq=1, user="rin", content="the update drops on friday"),
+           _E2(seq=2, user="moss", content="hard pass, the update broke my build"),
+           _E2(seq=3, user="vex", content="wait, who said the update drops friday")]
+    def _vk(t, es=_ve):
+        return [v.kind for v in _fv(t, es)]
+    assert _vk("rin said it, the update drops friday") == []
+    assert _vk('rin said "the update drops on friday"') == []
+    assert _vk("dario thinks the specs are mid, he said so earlier") == ["person"]
+    assert _vk("dario hasn't said anything here, no clue what he thinks") == []
+    assert _vk('moss said "i already preordered the deluxe edition"') == ["quote"]
+    assert _vk("") == []
+    _vp = [_E2(seq=1, user="rin", content="the update is huge"),
+           _E2(seq=2, user="moss", content="hard pass from me")]
+    assert _vk("the final starts at 8:30pm, be ready", _vp) == ["time"]
+    assert _vk("the final is next tuesday, be ready", _vp) == ["time"]
+    print("draft_validation OK")
+
     # embedding layer helpers: cosine best-match with margin, and the shadow verdict bands.
     from discord_agent.context import best_embedding_match as _bem
     from discord_agent.context import embedding_verdict as _ev
@@ -1556,12 +1576,13 @@ async def main() -> int:
         _ll("2026-01-05 12:00:00,000", "gate: ch1 trigger=#4 anchor=#3 via=overlap score=0.50"),
         _ll("2026-01-05 12:00:01,000", "thread-state: ch1 anchor=#3 participants=2 entities=storage@#4 open_q=none"),
         _ll("2026-01-05 12:01:00,000", "schedule poll_time intent failed"),
+        _ll("2026-01-05 12:02:00,000", "validate: ch1 kind=person detail=dario said"),
     ])
     assert _sdays["2026-01-05"] == {"schedule_fires": 4, "schedule_posted": 1,
                                     "schedule_no_text": 1, "schedule_dropped": 1,
                                     "schedule_retries": 1, "schedule_budget_errors": 1,
                                     "schedule_intent_failures": 1, "gate_lines": 1,
-                                    "thread_state_lines": 1}, _sdays["2026-01-05"]
+                                    "thread_state_lines": 1, "validate_lines": 1}, _sdays["2026-01-05"]
     print("log_metrics OK")
 
     print(f"config: debounce={c.debounce_secs_default if hasattr(c,'debounce_secs_default') else cfg.get('chime_in','debounce_seconds',default='?')}"

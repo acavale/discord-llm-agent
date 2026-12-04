@@ -35,6 +35,7 @@ from .memory import MemberMemory, Quirks
 from .messages import Messages
 from .scheduler import Scheduler
 from .tools import ToolContext
+from .validate import find_violations
 
 logger = logging.getLogger(__name__)
 
@@ -648,6 +649,11 @@ class DiscordAgent(discord.Client):
         if self._echoes_human(cid, result.text):
             logger.info("ch%s suppressed a reply that parroted a human line verbatim", cid)
             return
+        try:  # shadow draft validation: log invented people/times/quotes; never blocks the send
+            for _v in find_violations(result.text, entries, extra_names=self.name_aliases):
+                logger.info("validate: ch%s kind=%s detail=%s", cid, _v.kind, _v.detail)
+        except Exception:
+            pass
         clean = await self._send_multi(channel, result.text, cap=target)
         if consume_budget:
             self.budget.record_speak(cid)
@@ -700,6 +706,12 @@ class DiscordAgent(discord.Client):
                     break
                 if not first:  # brief human-like beat before a follow-up lands
                     await asyncio.sleep(min(1.5, 0.5 + len(clean) / 220))
+                try:  # shadow draft validation, same as the single-shot path
+                    for _v in find_violations(clean, self.transcripts.recent(cid, self.transcript_n),
+                                              extra_names=self.name_aliases):
+                        logger.info("validate: ch%s kind=%s detail=%s", cid, _v.kind, _v.detail)
+                except Exception:
+                    pass
                 await self._send(channel, clean)
                 self.transcripts.add(cid, Entry(user="agent", content=clean, is_bot=True))
                 if (getattr(channel, "guild", None) is not None
