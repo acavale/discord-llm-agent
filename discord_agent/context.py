@@ -185,9 +185,12 @@ def build_system_prompt(
     # minute costs nothing. The persona template's own {date}/{time} line was removed from
     # the production config for the same reason; this block carries that information now.
     result += (
-        f"\n\nRight now it is {now.strftime('%A')} {_part_of_day(now)}, {now.strftime('%I:%M %p')} on"
-        f" {now.strftime('%B %d, %Y')}. Greet and reference the time accordingly -- never say 'good morning'"
+        f"\n\nRight now it is {now.strftime('%A')} {_part_of_day(now)},"
+        f" {now.strftime('%B %d, %Y')}. Greet accordingly -- never say 'good morning'"
         f" in the afternoon/evening, and never name a different day of the week than {now.strftime('%A')}."
+        " No clock time is given on purpose: an exact time in the prompt gets parroted into"
+        " replies that have nothing to do with the time (measured Dec 4: ~13 of 15 replies"
+        " mentioned the clock with it, ~3 of 15 without)."
     )
     if parts_out is not None:
         # Char sizes of the prompt's variable parts, so sessions can see which block makes
