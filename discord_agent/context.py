@@ -337,7 +337,9 @@ def thread_state_block(entries: list[Entry], anchor_seq: int | None) -> str:
             text = (q.content or "").strip().replace("\n", " ")
             if len(text) > 90:
                 text = text[:87] + "..."
-            lines.append(f"- open question, still unanswered: #{q.seq} {q.user}: \"{text}\"")
+            lines.append(f"- open question, still unanswered: #{q.seq} {q.user}: \"{text}\""
+                         " (nobody in the thread has settled this; do not settle it"
+                         " yourself, treat it as still open)")
     return "\n".join(lines)
 
 
