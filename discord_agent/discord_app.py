@@ -332,6 +332,7 @@ class DiscordAgent(discord.Client):
         self.member_memory = MemberMemory(store.member_memory_file)
         self.quirks = Quirks(store.quirks_file)
         self.transcripts = Transcripts(maxlen=self.transcript_n)
+        self._pending_receipt: dict[str, float] = {}  # cid -> trigger ts awaiting its first send
         self.gate = Gate(floor=float(cfg.get("chime_in", "gate_floor", default=0.5)))
         self.budget = RhythmBudget(
             hourly_budget=int(cfg.get("chime_in", "per_channel_hourly_budget", default=6)),
@@ -598,6 +599,10 @@ class DiscordAgent(discord.Client):
     # ---------- the shared response path ----------
     async def _respond(self, channel, cid: str, allow_silence: bool, consume_budget: bool = False) -> None:
         entries = self.transcripts.recent(cid, self.transcript_n)
+        if entries and not entries[-1].is_bot:
+            # Receipt stamp for the user-perceived latency metric: the trigger entry's ts is
+            # when the message landed; _send logs the delta at the first successful send.
+            self._pending_receipt[cid] = entries[-1].ts
         _state_block = ""
         try:  # shadow continuation gate: classify only, never affects the prompt yet
             _aseq, _via, _score = find_anchor(entries)
@@ -1736,9 +1741,22 @@ class DiscordAgent(discord.Client):
         for chunk in self._chunks(text, self.max_len):
             try:
                 await channel.send(chunk)
+                self._note_first_send(channel)
             except discord.DiscordException as exc:
                 logger.error("send failed: %s", exc)
                 break
+
+    def _note_first_send(self, channel) -> None:
+        """Log receipt -> first successful send for the pending reply in this channel, once.
+        The stamp is set at the top of _respond from the trigger entry's ts; scheduled posts
+        never stamp, so they never log. A stamp older than 15 minutes is dropped silently:
+        the turn that set it stayed silent and this send is not its reply."""
+        stamp = self._pending_receipt.pop(str(channel.id), None)
+        if stamp is None:
+            return
+        delta = time.time() - stamp
+        if 0 <= delta <= 900:
+            logger.info("reply latency: ch%s receipt_to_first_send=%.1fs", channel.id, delta)
 
     @staticmethod
     def _chunks(text: str, size: int):

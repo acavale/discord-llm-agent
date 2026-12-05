@@ -36,6 +36,7 @@ _LLM_CALL = re.compile(r"llm call: model=\S+ wall=([\d.]+)s prompt_tokens=(\d+|\
                        r"(?: turn=\S+ kind=(\S+) n=\d+ finish=\S+)?(?: cached=(\d+))?"
                        r"(?: load=([\d.]+)s prefill=([\d.]+)s decode=([\d.]+)s)?")
 _LLM_TURN = re.compile(r"llm turn: turn=\S+ kind=\S+ calls=(\d+) wall=([\d.]+)s")
+_LATENCY = re.compile(r"reply latency: ch\S+ receipt_to_first_send=([\d.]+)s")
 _PARTS = re.compile(r"prompt parts: total_chars=(\d+) persona_chars=(\d+) memory_chars=(\d+) quirks_chars=(\d+) chatter_chars=(\d+)")
 
 # metric -> substrings that must ALL appear in the line
@@ -76,6 +77,7 @@ def analyze_log(lines: list[str]) -> OrderedDict[str, dict[str, float]]:
     cached: dict[str, list[int]] = {}  # day -> [reported calls, cached token sum]
     kinds: dict[str, dict[str, int]] = {}  # day -> {kind: calls}
     turns: dict[str, list[float]] = {}  # day -> [turns, calls_sum, wall_sum]
+    latency: dict[str, list[float]] = {}  # day -> [samples, seconds_sum]
     last_day: str | None = None
     for line in lines:
         m = _LINE.match(line)
@@ -87,6 +89,12 @@ def analyze_log(lines: list[str]) -> OrderedDict[str, dict[str, float]]:
             continue
         last_day = m.group(1)
         day = days.setdefault(last_day, {})
+        lat = _LATENCY.search(line)
+        if lat:
+            acc = latency.setdefault(last_day, [0, 0.0])
+            acc[0] += 1
+            acc[1] += float(lat.group(1))
+            continue
         part = _PARTS.search(line)
         if part:
             acc = parts.setdefault(last_day, [0, 0.0, 0.0, 0.0])
@@ -154,6 +162,9 @@ def analyze_log(lines: list[str]) -> OrderedDict[str, dict[str, float]]:
     for day_name, (samples, total) in cached.items():
         days[day_name]["llm_cache_samples"] = samples
         days[day_name]["llm_cached_tokens_avg"] = round(total / samples, 2)
+    for day_name, (n, total) in latency.items():
+        days[day_name]["reply_latency_samples"] = int(n)
+        days[day_name]["reply_latency_avg_s"] = round(total / n, 1)
     for day_name, kacc in kinds.items():
         day = days[day_name]
         for kind_name, count in sorted(kacc.items()):
