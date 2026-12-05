@@ -9,8 +9,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass
 
+from . import llm as llmmod
 from . import tools as toolreg
 
 logger = logging.getLogger(__name__)
@@ -82,6 +84,36 @@ async def run(
     force_first_tool: str | None = None,
     temperature: float | None = None,
     timeout: float | None = None,
+    kind: str = "reply",
+) -> AgentResult:
+    """One agent turn. Opens a labeled turn context so every LLM call the turn makes is stamped
+    with the turn id and kind in the timing log, and logs a one-line turn summary at the end
+    (calls made, wall time, tools dispatched): calls-per-turn is a cost of its own, separate
+    from per-call slowness, and the summary is where it shows."""
+    turn, token = llmmod.begin_turn(kind)
+    started = time.monotonic()
+    try:
+        return await _run_inner(llm, system_prompt, messages, enabled_tools, ctx, allow_silence,
+                                max_rounds, force_first_tool, temperature, timeout, turn)
+    finally:
+        logger.info("llm turn: turn=%s kind=%s calls=%d wall=%.1fs tools=%s",
+                    turn["turn"], kind, turn["calls"], time.monotonic() - started,
+                    ",".join(turn["tools"]) or "-")
+        llmmod.end_turn(token)
+
+
+async def _run_inner(
+    llm,
+    system_prompt: str,
+    messages: list[dict],
+    enabled_tools: set[str],
+    ctx: toolreg.ToolContext,
+    allow_silence: bool,
+    max_rounds: int,
+    force_first_tool: str | None,
+    temperature: float | None,
+    timeout: float | None,
+    turn: dict,
 ) -> AgentResult:
     system = system_prompt + (_SILENCE_GUIDANCE if allow_silence else "")
     if force_first_tool:
@@ -104,6 +136,7 @@ async def run(
         tool_choice = "auto"
         if _round == 0 and force_first_tool and schema_list and force_first_tool in enabled_tools:
             tool_choice = {"type": "function", "function": {"name": force_first_tool}}
+        turn["calls"] += 1
         resp = await asyncio.to_thread(llm.complete, convo, schema_list or None, temperature, tool_choice, timeout=timeout)
         tool_calls = resp["tool_calls"]
 
@@ -131,6 +164,7 @@ async def run(
                                   "content": "(recall budget for this turn is used up; answer with what you have)"})
                     continue
                 recalls += 1
+            turn["tools"].append(tc["name"])
             result = await toolreg.dispatch(tc["name"], tc["arguments"], ctx)
             convo.append({"role": "tool", "tool_call_id": tc["id"] or tc["name"], "content": result})
         # Backstop against search spirals: once the per-turn search budget is spent, drop web_search from
@@ -141,6 +175,7 @@ async def run(
             schema_list = [s for s in schema_list if s.get("function", {}).get("name") != "recall"]
 
     # Out of tool rounds: force a final answer with no tools.
+    turn["calls"] += 1
     resp = await asyncio.to_thread(llm.complete, convo, None, temperature, timeout=timeout)
     text = (resp["content"] or "").strip()
     if not text or _is_silence(text):

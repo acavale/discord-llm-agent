@@ -1398,6 +1398,62 @@ async def main() -> int:
         _llm_logger.setLevel(_old_level)
     print("llm_timing OK")
 
+    # call_instrumentation: calls inside a turn carry the turn id, kind and ordinal; provider
+    # stage durations and cached tokens ride the same line when the provider sends them;
+    # standalone calls take an explicit kind; agent.run logs a per-turn summary.
+    _records.clear()
+    _llm_logger.addHandler(_cap)
+    _llm_logger.setLevel(_logging.INFO)
+    class _FakeResp4:
+        def raise_for_status(self): pass
+        def json(self): return {"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 2400, "completion_tokens": 87,
+                                          "prompt_tokens_details": {"cached_tokens": 1200}},
+                                "load_duration": 500_000_000, "prompt_eval_duration": 2_000_000_000,
+                                "eval_duration": 3_000_000_000}
+    try:
+        _llm_mod.requests.post = lambda url, headers=None, json=None, timeout=None: _FakeResp4()
+        _probe = _llm_mod.LLM(api_key="<redacted>", model="m")
+        _ctx, _tok = _llm_mod.begin_turn("reply")
+        _probe.complete([{"role": "user", "content": "x"}])
+        _probe.complete([{"role": "user", "content": "x"}])
+        _llm_mod.end_turn(_tok)
+        _calls = [r for r in _records if "llm call:" in r]
+        assert len(_calls) == 2, _records
+        assert "kind=reply n=1" in _calls[0] and "kind=reply n=2" in _calls[1], _calls
+        _turn_ids = {r.split("turn=")[1].split()[0] for r in _calls}
+        assert len(_turn_ids) == 1 and _turn_ids != {"-"}, _calls
+        assert "cached=1200" in _calls[0] and "load=0.50s prefill=2.00s decode=3.00s" in _calls[0], _calls
+        _records.clear()
+        _probe.complete([{"role": "user", "content": "x"}], kind="vision")
+        assert any("turn=- kind=vision n=1" in r for r in _records), _records
+    finally:
+        _llm_mod.requests.post = _orig_post
+        _llm_logger.removeHandler(_cap)
+        _llm_logger.setLevel(_old_level)
+    _arecords = []
+    class _ACap(_logging.Handler):
+        def emit(self, record):
+            _arecords.append(record.getMessage())
+    _agent_logger = _logging.getLogger("discord_agent.agent")
+    _acap = _ACap()
+    _aold = _agent_logger.level
+    _agent_logger.addHandler(_acap)
+    _agent_logger.setLevel(_logging.INFO)
+    class _TurnLLM:
+        def complete(self, messages, tools=None, temperature=None, tool_choice="auto", timeout=None):
+            return {"content": "hello", "tool_calls": []}
+    try:
+        _tres = await _agentmod.run(_TurnLLM(), "sys", [{"role": "user", "content": "hi"}],
+                                    set(), None, allow_silence=False, kind="scheduled")
+        assert _tres.text == "hello", _tres
+        assert any("llm turn:" in r and "kind=scheduled" in r and "calls=1" in r and "tools=-" in r
+                   for r in _arecords), _arecords
+    finally:
+        _agent_logger.removeHandler(_acap)
+        _agent_logger.setLevel(_aold)
+    print("call_instrumentation OK")
+
     # transcript_budget: rendered history is character-bounded; oldest drop first, newest kept whole
     from discord_agent.context import Entry as _E2
     from discord_agent.context import build_user_messages as _bum
@@ -1684,6 +1740,19 @@ async def main() -> int:
                                     "schedule_retries": 1, "schedule_budget_errors": 1,
                                     "schedule_intent_failures": 1, "gate_lines": 1,
                                     "thread_state_lines": 1, "validate_lines": 1}, _sdays["2026-01-05"]
+    _idays = _lm.analyze_log([
+        _ll("2026-01-06 10:00:00,000", "llm call: model=m wall=10.0s prompt_tokens=1000 completion_tokens=50 turn=aaa kind=reply n=1 finish=stop cached=400 load=0.50s prefill=2.00s decode=3.00s"),
+        _ll("2026-01-06 10:01:00,000", "llm call: model=m wall=20.0s prompt_tokens=3000 completion_tokens=70 turn=aaa kind=reply n=2 finish=stop load=1.50s prefill=4.00s decode=5.00s"),
+        _ll("2026-01-06 10:02:00,000", "llm call: model=m wall=5.0s prompt_tokens=500 completion_tokens=10 turn=bbb kind=scheduled n=1 finish=stop"),
+        _ll("2026-01-06 10:03:00,000", "llm turn: turn=aaa kind=reply calls=2 wall=30.0s tools=recall"),
+        _ll("2026-01-06 10:04:00,000", "llm turn: turn=bbb kind=scheduled calls=1 wall=5.0s tools=-"),
+    ])
+    assert _idays["2026-01-06"] == {"llm_calls": 3, "llm_wall_avg_s": 11.7, "llm_prompt_tokens_avg": 1500,
+                                    "llm_stage_timed": 2, "llm_load_avg_s": 1.0, "llm_prefill_avg_s": 3.0,
+                                    "llm_decode_avg_s": 4.0, "llm_cached_tokens_avg": 200,
+                                    "llm_kind_reply": 2, "llm_kind_scheduled": 1,
+                                    "llm_turns": 2, "llm_calls_per_turn_avg": 1.5,
+                                    "llm_turn_wall_avg_s": 17.5}, _idays["2026-01-06"]
     print("log_metrics OK")
 
     print(f"config: debounce={c.debounce_secs_default if hasattr(c,'debounce_secs_default') else cfg.get('chime_in','debounce_seconds',default='?')}"

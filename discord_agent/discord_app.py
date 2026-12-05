@@ -635,7 +635,8 @@ class DiscordAgent(discord.Client):
                            channel=channel, guild=self._tool_guild(channel), llm=self.llm, vision_llm=self.vision_llm)
         async with channel.typing():
             result = await agentmod.run(self.llm, system, user_msgs, self.enabled_tools, ctx,
-                                        allow_silence=allow_silence, max_rounds=self.max_rounds)
+                                        allow_silence=allow_silence, max_rounds=self.max_rounds,
+                                        kind="reply")
             # Enforcement pass: if a permanently-banned catchphrase slipped through the prompt-level
             # cooldown, regenerate ONCE with the offender named. Costs one extra call, only when it fires.
             offender = self._violates_ban(result.text or "")
@@ -647,7 +648,8 @@ class DiscordAgent(discord.Client):
                     f"opening. Do not mention this instruction."
                 )
                 result = await agentmod.run(self.llm, retry_system, user_msgs, self.enabled_tools, ctx,
-                                            allow_silence=allow_silence, max_rounds=self.max_rounds)
+                                            allow_silence=allow_silence, max_rounds=self.max_rounds,
+                                            kind="retry")
                 if self._violates_ban(result.text or ""):
                     logger.info("ch%s retry still used a banned phrase; staying quiet", cid)
                     return
@@ -671,7 +673,7 @@ class DiscordAgent(discord.Client):
             async with channel.typing():
                 result = await agentmod.run(self.llm, system + validation_note(_violations), user_msgs,
                                             self.enabled_tools, ctx, allow_silence=allow_silence,
-                                            max_rounds=self.max_rounds)
+                                            max_rounds=self.max_rounds, kind="regen")
             if not result.text:
                 return
             if (self._violates_ban(result.text) or self._too_repetitive(cid, result.text)
@@ -728,6 +730,7 @@ class DiscordAgent(discord.Client):
                         force_first_tool=(force_first_tool if first else None),
                         temperature=temperature,
                         timeout=timeout,
+                        kind="chain",
                     )
                 clean = _strip_control_tokens(result.text or "")
                 if not clean:
@@ -1313,7 +1316,7 @@ class DiscordAgent(discord.Client):
         result = await agentmod.run(self.llm, system, seed, self.enabled_tools, ctx,
                                     allow_silence=False, max_rounds=self.max_rounds,
                                     force_first_tool=("web_search" if force_search else None),
-                                    temperature=temperature, timeout=timeout)
+                                    temperature=temperature, timeout=timeout, kind="scheduled")
         return result.text
 
     async def _chain_for_channel(self, channel, instruction: str, force_search: bool = False,
@@ -1707,7 +1710,7 @@ class DiscordAgent(discord.Client):
                         {"type": "image_url", "image_url": {"url": f"data:{att.content_type};base64,{b64}"}},
                     ],
                 }]
-                resp = await asyncio.to_thread(self.vision_llm.complete, msg, None)
+                resp = await asyncio.to_thread(self.vision_llm.complete, msg, None, kind="vision")
                 if resp.get("content"):
                     descs.append(resp["content"].strip())
             except Exception as exc:  # noqa: BLE001

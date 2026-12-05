@@ -6,15 +6,35 @@ rest of the code never touches the raw API shape.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import re
 import time
+import uuid
 from typing import Any
 
 import requests
 
 logger = logging.getLogger(__name__)
+
+# Per-turn call labeling for the timing log. agent.run opens a turn; every complete() inside it
+# stamps its log lines with the turn id, the kind of work, and the call's ordinal in the turn, so a
+# slow reply can be attributed from the log (which turn, which round, prefill vs decode) instead of
+# guessed at from a bare average. Direct callers (vision, reflection) pass kind= instead and get a
+# standalone label. ContextVar so concurrent turns on different channels never cross-label.
+_CALL_CTX: contextvars.ContextVar[dict | None] = contextvars.ContextVar("llm_call_ctx", default=None)
+
+
+def begin_turn(kind: str) -> tuple[dict, contextvars.Token]:
+    """Open a labeled turn: returns (ctx, token); pass the token to end_turn when the turn ends.
+    ctx accumulates the call count and the tool names dispatched, for the turn summary line."""
+    ctx: dict = {"turn": uuid.uuid4().hex[:10], "kind": kind, "n": 0, "calls": 0, "tools": []}
+    return ctx, _CALL_CTX.set(ctx)
+
+
+def end_turn(token: contextvars.Token) -> None:
+    _CALL_CTX.reset(token)
 
 _DEFAULT_BASE_URL = "https://api.x.ai/v1"  # xAI (Grok). Ollama: http://<host>:11434/v1 (OpenAI-compatible)
 
@@ -118,11 +138,22 @@ class LLM:
         temperature: float | None = None,
         tool_choice: str = "auto",
         timeout: float | None = None,
+        kind: str | None = None,
     ) -> dict:
         """Return {"content": str, "tool_calls": [{"id","name","arguments"}]}.
 
         `arguments` is a parsed dict. On error, returns content="" and no tool calls.
+        `kind` labels a standalone call (vision, reflection) in the timing log; calls inside an
+        agent.run turn are labeled by the turn context instead.
         """
+        ctx = _CALL_CTX.get()
+        if kind is not None:
+            turn, label, n = "-", kind, 1
+        elif ctx is not None:
+            ctx["n"] += 1
+            turn, label, n = ctx["turn"], ctx["kind"], ctx["n"]
+        else:
+            turn, label, n = "-", "direct", 1
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
@@ -154,17 +185,34 @@ class LLM:
             if choice.get("finish_reason") == "length":
                 logger.warning("response hit the max_tokens cap (%s); output truncated", self.max_tokens)
             # Per-call timing and token counts, so slow calls can be attributed (prompt size vs
-            # generation length vs raw slowness) from the log instead of guessed at.
+            # generation length vs raw slowness) from the log instead of guessed at. Ollama's
+            # native stage durations ride along at the top level when the provider sends them
+            # (nanoseconds): load / prefill / decode split the wall clock into the parts that
+            # have different fixes. Absent fields are simply not logged.
             usage = data.get("usage") or {}
+            extra = f" turn={turn} kind={label} n={n} finish={choice.get('finish_reason') or '-'}"
+            details = usage.get("prompt_tokens_details") or {}
+            if details.get("cached_tokens") is not None:
+                extra += f" cached={details['cached_tokens']}"
+            stages = []
+            for field, name in (("load_duration", "load"), ("prompt_eval_duration", "prefill"),
+                                ("eval_duration", "decode")):
+                raw = data.get(field)
+                if isinstance(raw, (int, float)):
+                    stages.append(f"{name}={raw / 1e9:.2f}s")
+            if stages:
+                extra += " " + " ".join(stages)
             logger.info(
-                "llm call: model=%s wall=%.1fs prompt_tokens=%s completion_tokens=%s",
+                "llm call: model=%s wall=%.1fs prompt_tokens=%s completion_tokens=%s%s",
                 self.model,
                 time.monotonic() - started,
                 usage.get("prompt_tokens", "?"),
                 usage.get("completion_tokens", "?"),
+                extra,
             )
         except Exception as exc:  # noqa: BLE001 - surface as empty, caller decides
-            logger.error("xAI request failed after %.1fs: %s", time.monotonic() - started, exc)
+            logger.error("xAI request failed after %.1fs: %s (turn=%s kind=%s n=%d)",
+                         time.monotonic() - started, exc, turn, label, n)
             return {"content": "", "tool_calls": []}
 
         tool_calls = []

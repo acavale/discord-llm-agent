@@ -68,7 +68,7 @@ def extract_member_facts(llm, evidence: str, known_block: str, roster: list[str]
     )
     convo = [{"role": "system", "content": _EXTRACT_SYSTEM}, {"role": "user", "content": user}]
     try:
-        resp = llm.complete(convo, None, 0.3)  # no tools -> plain content; low temp for grounded extraction
+        resp = llm.complete(convo, None, 0.3, kind="reflection")  # no tools -> plain content; low temp for grounded extraction
     except Exception:  # noqa: BLE001
         logger.exception("reflection extract call failed")
         return []

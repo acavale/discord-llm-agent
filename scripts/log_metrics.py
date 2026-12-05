@@ -13,6 +13,8 @@ The failure modes that matter for clanker-channel quality are all single log lin
   - shadow gate and thread-state lines (response-path traffic through the Phase 5 checks)
   - logins (restarts) and tracebacks
   - per-call LLM timing lines, folded into per-day call counts and average wall time / prompt size
+  - per-call provider stage timing (load / prefill / decode, when the provider sends it), call
+    counts by turn kind, and per-turn summary lines folded into calls-per-turn and turn wall
   - prompt-part size lines, folded into per-day average system-prompt chars (total, member memory, background chatter)
 
 This tool counts them per day so a session can report deltas instead of re-grepping the log by hand.
@@ -29,7 +31,10 @@ from collections import OrderedDict
 from pathlib import Path
 
 _LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2},\d{3} ")
-_LLM_CALL = re.compile(r"llm call: model=\S+ wall=([\d.]+)s prompt_tokens=(\d+|\?) completion_tokens=(\d+|\?)")
+_LLM_CALL = re.compile(r"llm call: model=\S+ wall=([\d.]+)s prompt_tokens=(\d+|\?) completion_tokens=(\d+|\?)"
+                       r"(?: turn=\S+ kind=(\S+) n=\d+ finish=\S+)?(?: cached=(\d+))?"
+                       r"(?: load=([\d.]+)s prefill=([\d.]+)s decode=([\d.]+)s)?")
+_LLM_TURN = re.compile(r"llm turn: turn=\S+ kind=\S+ calls=(\d+) wall=([\d.]+)s")
 _PARTS = re.compile(r"prompt parts: total_chars=(\d+) persona_chars=(\d+) memory_chars=(\d+) quirks_chars=(\d+) chatter_chars=(\d+)")
 
 # metric -> substrings that must ALL appear in the line
@@ -66,6 +71,9 @@ def analyze_log(lines: list[str]) -> OrderedDict[str, dict[str, float]]:
     days: OrderedDict[str, dict[str, float]] = OrderedDict()
     timing: dict[str, list[float]] = {}  # day -> [calls, wall_sum, prompt_sum, prompt_n]
     parts: dict[str, list[float]] = {}  # day -> [n, total_sum, memory_sum, chatter_sum]
+    stages: dict[str, list[float]] = {}  # day -> [n, load_sum, prefill_sum, decode_sum, cached_sum]
+    kinds: dict[str, dict[str, int]] = {}  # day -> {kind: calls}
+    turns: dict[str, list[float]] = {}  # day -> [turns, calls_sum, wall_sum]
     last_day: str | None = None
     for line in lines:
         m = _LINE.match(line)
@@ -93,6 +101,24 @@ def analyze_log(lines: list[str]) -> OrderedDict[str, dict[str, float]]:
             if call.group(2) != "?":
                 acc[2] += int(call.group(2))
                 acc[3] += 1
+            if call.group(4):
+                kacc = kinds.setdefault(last_day, {})
+                kacc[call.group(4)] = kacc.get(call.group(4), 0) + 1
+            if call.group(6):
+                sacc = stages.setdefault(last_day, [0, 0.0, 0.0, 0.0, 0.0])
+                sacc[0] += 1
+                sacc[1] += float(call.group(6))
+                sacc[2] += float(call.group(7))
+                sacc[3] += float(call.group(8))
+                if call.group(5):
+                    sacc[4] += int(call.group(5))
+            continue
+        turn = _LLM_TURN.search(line)
+        if turn:
+            tacc = turns.setdefault(last_day, [0, 0.0, 0.0])
+            tacc[0] += 1
+            tacc[1] += int(turn.group(1))
+            tacc[2] += float(turn.group(2))
             continue
         matched = False
         for metric, subs in _PATTERNS:
@@ -115,6 +141,23 @@ def analyze_log(lines: list[str]) -> OrderedDict[str, dict[str, float]]:
         day["sys_chars_avg"] = round(total_sum / n)
         day["memory_chars_avg"] = round(memory_sum / n)
         day["chatter_chars_avg"] = round(chatter_sum / n)
+    for day_name, (n, load_sum, prefill_sum, decode_sum, cached_sum) in stages.items():
+        day = days[day_name]
+        day["llm_stage_timed"] = int(n)
+        day["llm_load_avg_s"] = round(load_sum / n, 2)
+        day["llm_prefill_avg_s"] = round(prefill_sum / n, 2)
+        day["llm_decode_avg_s"] = round(decode_sum / n, 2)
+        if cached_sum:
+            day["llm_cached_tokens_avg"] = round(cached_sum / n)
+    for day_name, kacc in kinds.items():
+        day = days[day_name]
+        for kind_name, count in sorted(kacc.items()):
+            day[f"llm_kind_{kind_name}"] = count
+    for day_name, (n, calls_sum, wall_sum) in turns.items():
+        day = days[day_name]
+        day["llm_turns"] = int(n)
+        day["llm_calls_per_turn_avg"] = round(calls_sum / n, 2)
+        day["llm_turn_wall_avg_s"] = round(wall_sum / n, 1)
     return days
 
 
