@@ -408,6 +408,118 @@ async def main() -> int:
         c.style_samples = _saved_style
     print("emit_chain OK")
 
+    # reply latency: the receipt time is a _respond local passed only to that turn's own send.
+    # A turn that stays quiet leaves nothing behind, so a later scheduled-style send in the same
+    # channel logs no sample; a real reply logs exactly one, bucketed by the turn's tools; a
+    # failed send never fires the callback. Regression for the shared-stamp leak.
+    import logging as _logging
+
+    from discord_agent.context import Entry as _LatEntry
+
+    class _LatChannel:
+        def __init__(self, cid):
+            self.sent = []
+            self.id = cid
+            self.guild = None
+
+        def typing(self):
+            return _NullCtx()
+
+        async def send(self, text):
+            self.sent.append(text)
+
+    class _FlakyChannel(_LatChannel):
+        def __init__(self, cid):
+            super().__init__(cid)
+            self.fail_next = True
+
+        async def send(self, text):
+            if self.fail_next:
+                self.fail_next = False
+                raise discord.DiscordException("boom")
+            self.sent.append(text)
+
+    _lat_records = []
+
+    class _LatHandler(_logging.Handler):
+        def emit(self, record):
+            _lat_records.append(record.getMessage())
+
+    _lat_logger = _logging.getLogger("discord_agent.discord_app")
+    _lat_handler = _LatHandler()
+    _lat_logger.addHandler(_lat_handler)
+    _lat_prev_level = _lat_logger.level
+    _lat_logger.setLevel(_logging.INFO)
+    _orig_run_lat = agentmod.run
+    _saved_fake = c.__dict__.pop("_respond", None)  # the debounce section leaves a fake on the instance
+    _saved_chain, _saved_weights = c.chain_enabled, c.msg_count_weights
+    _saved_reflect = c._maybe_reflect
+    c.chain_enabled = False
+    c.msg_count_weights = [0, 0, 1]  # replies always split to the full part count
+    c._maybe_reflect = lambda cid: None
+    c.style_samples = 0
+    c.__dict__.pop("_respond", None)  # the debounce test stubbed it on the instance; this block needs the real one
+    try:
+        def _lat_lines():
+            return [m for m in _lat_records if m.startswith("reply latency:")]
+
+        # (a) quiet turn, then a scheduled-style send in the same channel: delivered, no sample
+        ch_q = _LatChannel(777001)
+
+        async def _run_quiet(*a, **k):
+            return agentmod.AgentResult(text=None)
+
+        agentmod.run = _run_quiet
+        c.transcripts.add("777001", _LatEntry(user="sam", content="hello there"))
+        await c._respond(ch_q, "777001", allow_silence=True)
+        assert ch_q.sent == [], ch_q.sent
+        await c._send_multi(ch_q, "scheduled post text")
+        assert ch_q.sent == ["scheduled post text"], ch_q.sent
+        assert _lat_lines() == [], _lat_lines()
+
+        # (b) a plain reply: exactly one sample, bucket no_search, both parts sent
+        ch_p = _LatChannel(777002)
+
+        async def _run_plain(*a, **k):
+            return agentmod.AgentResult(text="one\n---\ntwo", tools=())
+
+        agentmod.run = _run_plain
+        c.transcripts.add("777002", _LatEntry(user="sam", content="hello there"))
+        await c._respond(ch_p, "777002", allow_silence=False)
+        assert ch_p.sent == ["one", "two"], ch_p.sent
+        _lines = _lat_lines()
+        assert len(_lines) == 1 and "bucket=no_search" in _lines[0], _lines
+
+        # (c) a search reply: one more sample, bucket search
+        ch_s = _LatChannel(777003)
+
+        async def _run_search(*a, **k):
+            return agentmod.AgentResult(text="found it", tools=("web_search",))
+
+        agentmod.run = _run_search
+        c.transcripts.add("777003", _LatEntry(user="sam", content="look this up"))
+        await c._respond(ch_s, "777003", allow_silence=False)
+        _lines = _lat_lines()
+        assert len(_lines) == 2 and "bucket=search" in _lines[1], _lines
+
+        # (d) failed send: the callback fires only on a successful send, exactly once
+        ch_f = _FlakyChannel(777004)
+        _fires = []
+        await c._send_multi(ch_f, "retry me", on_first_send=lambda: _fires.append(1))
+        assert ch_f.sent == [] and _fires == [], (ch_f.sent, _fires)
+        await c._send_multi(ch_f, "retry me", on_first_send=lambda: _fires.append(1))
+        assert ch_f.sent == ["retry me"] and _fires == [1], (ch_f.sent, _fires)
+    finally:
+        agentmod.run = _orig_run_lat
+        if _saved_fake is not None:
+            c._respond = _saved_fake
+        c.chain_enabled, c.msg_count_weights = _saved_chain, _saved_weights
+        c._maybe_reflect = _saved_reflect
+        c.style_samples = _saved_style
+        _lat_logger.removeHandler(_lat_handler)
+        _lat_logger.setLevel(_lat_prev_level)
+    print("reply_latency OK")
+
     # message-count weighting: weights load (3, positive); the cap merges any excess into the last message
     assert len(c.msg_count_weights) == 3 and sum(c.msg_count_weights) > 0, c.msg_count_weights
     assert c._split_into_messages("a\n---\nb\n---\nc", cap=1) == ["a\n\nb\n\nc"]

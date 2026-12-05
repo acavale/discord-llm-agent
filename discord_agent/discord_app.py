@@ -332,7 +332,6 @@ class DiscordAgent(discord.Client):
         self.member_memory = MemberMemory(store.member_memory_file)
         self.quirks = Quirks(store.quirks_file)
         self.transcripts = Transcripts(maxlen=self.transcript_n)
-        self._pending_receipt: dict[str, tuple] = {}  # cid -> (trigger ts, bucket) awaiting its first send
         self.gate = Gate(floor=float(cfg.get("chime_in", "gate_floor", default=0.5)))
         self.budget = RhythmBudget(
             hourly_budget=int(cfg.get("chime_in", "per_channel_hourly_budget", default=6)),
@@ -599,10 +598,10 @@ class DiscordAgent(discord.Client):
     # ---------- the shared response path ----------
     async def _respond(self, channel, cid: str, allow_silence: bool, consume_budget: bool = False) -> None:
         entries = self.transcripts.recent(cid, self.transcript_n)
-        if entries and not entries[-1].is_bot:
-            # Receipt stamp for the user-perceived latency metric: the trigger entry's ts is
-            # when the message landed; _send logs the delta at the first successful send.
-            self._pending_receipt[cid] = (entries[-1].ts, None)
+        # Receipt time for the user-perceived latency metric: the trigger entry's ts is when
+        # the message landed. It stays a local, passed only to this turn's own send (below),
+        # so a turn that stays quiet leaves nothing behind for a later send to pick up.
+        receipt_ts = entries[-1].ts if entries and not entries[-1].is_bot else None
         _state_block = ""
         try:  # shadow continuation gate: classify only, never affects the prompt yet
             _aseq, _via, _score = find_anchor(entries)
@@ -698,11 +697,17 @@ class DiscordAgent(discord.Client):
                 logger.info("validate-enforce: ch%s action=dropped kinds=%s",
                             cid, ",".join(sorted({v.kind for v in _retry_violations})))
                 return
-        _stamp = self._pending_receipt.get(cid)
-        if _stamp is not None:
-            self._pending_receipt[cid] = (
-                _stamp[0], "search" if "web_search" in turn_tools else "no_search")
-        clean = await self._send_multi(channel, result.text, cap=target)
+        _on_first_send = None
+        if receipt_ts is not None:
+            _bucket = "search" if "web_search" in turn_tools else "no_search"
+
+            def _on_first_send(_ts=receipt_ts, _bucket=_bucket, _cid=cid):
+                _delta = time.time() - _ts
+                if 0 <= _delta <= 900:
+                    logger.info("reply latency: ch%s receipt_to_first_send=%.1fs bucket=%s",
+                                _cid, _delta, _bucket)
+
+        clean = await self._send_multi(channel, result.text, cap=target, on_first_send=_on_first_send)
         if consume_budget:
             self.budget.record_speak(cid)
         self.transcripts.add(cid, Entry(user="agent", content=clean, is_bot=True))
@@ -1732,42 +1737,38 @@ class DiscordAgent(discord.Client):
                 logger.debug("caption failed: %s", exc)
         return descs
 
-    async def _send_multi(self, channel, text: str, cap: int = 3) -> str:
+    async def _send_multi(self, channel, text: str, cap: int = 3, on_first_send=None) -> str:
         """Send a reply/post as up to `cap` messages, splitting on the --- separator so the bot can fire off
         a couple of texts in a row (conversation, injects, and scheduled posts all use this). Discord has no
         '---' rule, so a bare dash run is always our separator. Returns the cleaned joined text for the
         transcript/archive."""
         text = _strip_control_tokens(text)
         parts = self._split_into_messages(text, cap)
+        _fired = False
+
+        def _once():
+            nonlocal _fired
+            if not _fired:
+                _fired = True
+                on_first_send()
+
         for i, part in enumerate(parts):
             if i:  # brief human-like gap + typing before each follow-up message
                 async with channel.typing():
                     await asyncio.sleep(min(1.5, 0.5 + len(part) / 220))
-            await self._send(channel, part)
+            await self._send(channel, part, on_first_send=_once if on_first_send else None)
         return "\n".join(parts)
 
-    async def _send(self, channel, text: str) -> None:
+    async def _send(self, channel, text: str, on_first_send=None) -> None:
         text = _strip_control_tokens(text)
         for chunk in self._chunks(text, self.max_len):
             try:
                 await channel.send(chunk)
-                self._note_first_send(channel)
+                if on_first_send:
+                    on_first_send()
             except discord.DiscordException as exc:
                 logger.error("send failed: %s", exc)
                 break
-
-    def _note_first_send(self, channel) -> None:
-        """Log receipt -> first successful send for the pending reply in this channel, once.
-        The stamp is set at the top of _respond from the trigger entry's ts; scheduled posts
-        never stamp, so they never log. A stamp older than 15 minutes is dropped silently:
-        the turn that set it stayed silent and this send is not its reply."""
-        stamp = self._pending_receipt.pop(str(channel.id), None)
-        if stamp is None:
-            return
-        delta = time.time() - stamp[0]
-        if 0 <= delta <= 900:
-            logger.info("reply latency: ch%s receipt_to_first_send=%.1fs bucket=%s",
-                        channel.id, delta, stamp[1] or "unknown")
 
     @staticmethod
     def _chunks(text: str, size: int):
