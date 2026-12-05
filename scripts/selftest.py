@@ -1749,7 +1749,7 @@ async def main() -> int:
     ])
     assert _idays["2026-01-06"] == {"llm_calls": 3, "llm_wall_avg_s": 11.7, "llm_prompt_tokens_avg": 1500,
                                     "llm_stage_timed": 2, "llm_load_avg_s": 1.0, "llm_prefill_avg_s": 3.0,
-                                    "llm_decode_avg_s": 4.0, "llm_cached_tokens_avg": 200,
+                                    "llm_decode_avg_s": 4.0, "llm_cache_samples": 1, "llm_cached_tokens_avg": 400,
                                     "llm_kind_reply": 2, "llm_kind_scheduled": 1,
                                     "llm_turns": 2, "llm_calls_per_turn_avg": 1.5,
                                     "llm_turn_wall_avg_s": 17.5}, _idays["2026-01-06"]

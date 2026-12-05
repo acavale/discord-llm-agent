@@ -15,6 +15,7 @@ The failure modes that matter for clanker-channel quality are all single log lin
   - per-call LLM timing lines, folded into per-day call counts and average wall time / prompt size
   - per-call provider stage timing (load / prefill / decode, when the provider sends it), call
     counts by turn kind, and per-turn summary lines folded into calls-per-turn and turn wall
+  - cached tokens averaged over reporting calls only (a dash means no samples)
   - prompt-part size lines, folded into per-day average system-prompt chars (total, member memory, background chatter)
 
 This tool counts them per day so a session can report deltas instead of re-grepping the log by hand.
@@ -71,7 +72,8 @@ def analyze_log(lines: list[str]) -> OrderedDict[str, dict[str, float]]:
     days: OrderedDict[str, dict[str, float]] = OrderedDict()
     timing: dict[str, list[float]] = {}  # day -> [calls, wall_sum, prompt_sum, prompt_n]
     parts: dict[str, list[float]] = {}  # day -> [n, total_sum, memory_sum, chatter_sum]
-    stages: dict[str, list[float]] = {}  # day -> [n, load_sum, prefill_sum, decode_sum, cached_sum]
+    stages: dict[str, list[float]] = {}  # day -> [n, load_sum, prefill_sum, decode_sum]
+    cached: dict[str, list[int]] = {}  # day -> [reported calls, cached token sum]
     kinds: dict[str, dict[str, int]] = {}  # day -> {kind: calls}
     turns: dict[str, list[float]] = {}  # day -> [turns, calls_sum, wall_sum]
     last_day: str | None = None
@@ -104,14 +106,16 @@ def analyze_log(lines: list[str]) -> OrderedDict[str, dict[str, float]]:
             if call.group(4):
                 kacc = kinds.setdefault(last_day, {})
                 kacc[call.group(4)] = kacc.get(call.group(4), 0) + 1
+            if call.group(5) is not None:
+                samples = cached.setdefault(last_day, [0, 0])
+                samples[0] += 1
+                samples[1] += int(call.group(5))
             if call.group(6):
-                sacc = stages.setdefault(last_day, [0, 0.0, 0.0, 0.0, 0.0])
+                sacc = stages.setdefault(last_day, [0, 0.0, 0.0, 0.0])
                 sacc[0] += 1
                 sacc[1] += float(call.group(6))
                 sacc[2] += float(call.group(7))
                 sacc[3] += float(call.group(8))
-                if call.group(5):
-                    sacc[4] += int(call.group(5))
             continue
         turn = _LLM_TURN.search(line)
         if turn:
@@ -141,14 +145,15 @@ def analyze_log(lines: list[str]) -> OrderedDict[str, dict[str, float]]:
         day["sys_chars_avg"] = round(total_sum / n)
         day["memory_chars_avg"] = round(memory_sum / n)
         day["chatter_chars_avg"] = round(chatter_sum / n)
-    for day_name, (n, load_sum, prefill_sum, decode_sum, cached_sum) in stages.items():
+    for day_name, (n, load_sum, prefill_sum, decode_sum) in stages.items():
         day = days[day_name]
         day["llm_stage_timed"] = int(n)
         day["llm_load_avg_s"] = round(load_sum / n, 2)
         day["llm_prefill_avg_s"] = round(prefill_sum / n, 2)
         day["llm_decode_avg_s"] = round(decode_sum / n, 2)
-        if cached_sum:
-            day["llm_cached_tokens_avg"] = round(cached_sum / n)
+    for day_name, (samples, total) in cached.items():
+        days[day_name]["llm_cache_samples"] = samples
+        days[day_name]["llm_cached_tokens_avg"] = round(total / samples, 2)
     for day_name, kacc in kinds.items():
         day = days[day_name]
         for kind_name, count in sorted(kacc.items()):
@@ -179,11 +184,13 @@ def main(argv: list[str]) -> int:
                "gate_lines", "gate_embed_lines", "thread_state_lines", "validate_lines",
                "validate_enforce_lines",
                "llm_calls", "llm_wall_avg_s", "llm_prompt_tokens_avg",
-               "prompt_parts", "sys_chars_avg", "memory_chars_avg", "chatter_chars_avg"]
+               "prompt_parts", "sys_chars_avg", "memory_chars_avg", "chatter_chars_avg",
+               "llm_cache_samples", "llm_cached_tokens_avg"]
     print(f"{'day':<12}" + "".join(f"{m:>22}" for m in metrics))
     for day in list(days)[-days_n:]:
         counts = days[day]
-        print(f"{day:<12}" + "".join(f"{counts.get(m, 0):>22}" for m in metrics))
+        row = {"llm_cached_tokens_avg": "-", **counts}
+        print(f"{day:<12}" + "".join(f"{row.get(m, 0):>22}" for m in metrics))
     return 0
 
 
