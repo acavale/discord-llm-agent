@@ -332,7 +332,7 @@ class DiscordAgent(discord.Client):
         self.member_memory = MemberMemory(store.member_memory_file)
         self.quirks = Quirks(store.quirks_file)
         self.transcripts = Transcripts(maxlen=self.transcript_n)
-        self._pending_receipt: dict[str, float] = {}  # cid -> trigger ts awaiting its first send
+        self._pending_receipt: dict[str, tuple] = {}  # cid -> (trigger ts, bucket) awaiting its first send
         self.gate = Gate(floor=float(cfg.get("chime_in", "gate_floor", default=0.5)))
         self.budget = RhythmBudget(
             hourly_budget=int(cfg.get("chime_in", "per_channel_hourly_budget", default=6)),
@@ -602,7 +602,7 @@ class DiscordAgent(discord.Client):
         if entries and not entries[-1].is_bot:
             # Receipt stamp for the user-perceived latency metric: the trigger entry's ts is
             # when the message landed; _send logs the delta at the first successful send.
-            self._pending_receipt[cid] = entries[-1].ts
+            self._pending_receipt[cid] = (entries[-1].ts, None)
         _state_block = ""
         try:  # shadow continuation gate: classify only, never affects the prompt yet
             _aseq, _via, _score = find_anchor(entries)
@@ -692,6 +692,10 @@ class DiscordAgent(discord.Client):
                 logger.info("validate-enforce: ch%s action=dropped kinds=%s",
                             cid, ",".join(sorted({v.kind for v in _retry_violations})))
                 return
+        _stamp = self._pending_receipt.get(cid)
+        if _stamp is not None:
+            self._pending_receipt[cid] = (
+                _stamp[0], "search" if "web_search" in (result.tools or ()) else "plain")
         clean = await self._send_multi(channel, result.text, cap=target)
         if consume_budget:
             self.budget.record_speak(cid)
@@ -1754,9 +1758,10 @@ class DiscordAgent(discord.Client):
         stamp = self._pending_receipt.pop(str(channel.id), None)
         if stamp is None:
             return
-        delta = time.time() - stamp
+        delta = time.time() - stamp[0]
         if 0 <= delta <= 900:
-            logger.info("reply latency: ch%s receipt_to_first_send=%.1fs", channel.id, delta)
+            logger.info("reply latency: ch%s receipt_to_first_send=%.1fs bucket=%s",
+                        channel.id, delta, stamp[1] or "unknown")
 
     @staticmethod
     def _chunks(text: str, size: int):

@@ -1747,14 +1747,18 @@ async def main() -> int:
         _ll("2026-01-06 10:03:00,000", "llm turn: turn=aaa kind=reply calls=2 wall=30.0s tools=recall"),
         _ll("2026-01-06 10:04:00,000", "llm turn: turn=bbb kind=scheduled calls=1 wall=5.0s tools=-"),
         _ll("2026-01-06 10:05:00,000", "reply latency: ch1 receipt_to_first_send=42.5s"),
+        _ll("2026-01-06 10:06:00,000", "reply latency: ch1 receipt_to_first_send=100.0s bucket=search"),
+        _ll("2026-01-06 10:07:00,000", "reply latency: ch1 receipt_to_first_send=10.0s bucket=plain"),
     ])
     assert _idays["2026-01-06"] == {"llm_calls": 3, "llm_wall_avg_s": 11.7, "llm_prompt_tokens_avg": 1500,
                                     "llm_stage_timed": 2, "llm_load_avg_s": 1.0, "llm_prefill_avg_s": 3.0,
                                     "llm_decode_avg_s": 4.0, "llm_cache_samples": 1, "llm_cached_tokens_avg": 400,
                                     "llm_kind_reply": 2, "llm_kind_scheduled": 1,
                                     "llm_turns": 2, "llm_calls_per_turn_avg": 1.5,
-                                    "llm_turn_wall_avg_s": 17.5, "reply_latency_samples": 1,
-                                    "reply_latency_avg_s": 42.5}, _idays["2026-01-06"]
+                                    "llm_turn_wall_avg_s": 17.5, "reply_latency_samples": 3, "reply_latency_avg_s": 50.8,
+                                    "reply_latency_plain_samples": 1, "reply_latency_plain_avg_s": 10.0,
+                                    "reply_latency_search_samples": 1, "reply_latency_search_avg_s": 100.0,
+                                    "reply_latency_unknown_samples": 1, "reply_latency_unknown_avg_s": 42.5}, _idays["2026-01-06"]
     print("log_metrics OK")
 
     print(f"config: debounce={c.debounce_secs_default if hasattr(c,'debounce_secs_default') else cfg.get('chime_in','debounce_seconds',default='?')}"

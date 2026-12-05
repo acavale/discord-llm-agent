@@ -56,6 +56,7 @@ _RECALL_CAP = 1
 @dataclass
 class AgentResult:
     text: str | None  # None = stayed silent / nothing to send
+    tools: tuple = ()  # names of tools dispatched during the turn, in order
 
 
 def _assistant_tool_msg(content: str, tool_calls: list[dict]) -> dict:
@@ -93,8 +94,10 @@ async def run(
     turn, token = llmmod.begin_turn(kind)
     started = time.monotonic()
     try:
-        return await _run_inner(llm, system_prompt, messages, enabled_tools, ctx, allow_silence,
-                                max_rounds, force_first_tool, temperature, timeout, turn)
+        result = await _run_inner(llm, system_prompt, messages, enabled_tools, ctx, allow_silence,
+                                  max_rounds, force_first_tool, temperature, timeout, turn)
+        result.tools = tuple(turn["tools"])
+        return result
     finally:
         logger.info("llm turn: turn=%s kind=%s calls=%d wall=%.1fs tools=%s",
                     turn["turn"], kind, turn["calls"], time.monotonic() - started,
