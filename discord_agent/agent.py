@@ -167,12 +167,11 @@ async def _run_inner(
             turn["tools"].append(tc["name"])
             result = await toolreg.dispatch(tc["name"], tc["arguments"], ctx)
             convo.append({"role": "tool", "tool_call_id": tc["id"] or tc["name"], "content": result})
-        # Backstop against search spirals: once the per-turn search budget is spent, drop web_search from
-        # the toolset so the model physically can't search again and must answer with what it has.
-        if searches >= _SEARCH_CAP and schema_list:
-            schema_list = [s for s in schema_list if s.get("function", {}).get("name") != "web_search"]
-        if recalls >= _RECALL_CAP and schema_list:
-            schema_list = [s for s in schema_list if s.get("function", {}).get("name") != "recall"]
+        # The toolset stays frozen for the whole turn, even once a budget is spent: dropping a
+        # schema mid-turn changes the request prefix and the provider re-prefills the entire
+        # prompt on the next round (measured 2026-12-05: cached tokens fell to zero on every
+        # post-drop call). The caps still bind -- the dispatch loop above answers over-cap
+        # calls with the budget message and never runs the tool.
 
     # Out of tool rounds: force a final answer with no tools.
     turn["calls"] += 1
