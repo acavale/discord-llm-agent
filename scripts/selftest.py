@@ -1756,7 +1756,7 @@ async def main() -> int:
                                     "llm_kind_reply": 2, "llm_kind_scheduled": 1,
                                     "llm_turns": 2, "llm_calls_per_turn_avg": 1.5,
                                     "llm_turn_wall_avg_s": 17.5, "reply_latency_samples": 3, "reply_latency_avg_s": 50.8,
-                                    "reply_latency_plain_samples": 1, "reply_latency_plain_avg_s": 10.0,
+                                    "reply_latency_no_search_samples": 1, "reply_latency_no_search_avg_s": 10.0,
                                     "reply_latency_search_samples": 1, "reply_latency_search_avg_s": 100.0,
                                     "reply_latency_unknown_samples": 1, "reply_latency_unknown_avg_s": 42.5}, _idays["2026-01-06"]
     print("log_metrics OK")

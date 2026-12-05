@@ -95,7 +95,10 @@ def analyze_log(lines: list[str]) -> OrderedDict[str, dict[str, float]]:
             acc = latency.setdefault(last_day, [0, 0.0])
             acc[0] += 1
             acc[1] += float(lat.group(1))
-            bacc = latency_buckets.setdefault(last_day, {}).setdefault(lat.group(2) or "unknown", [0, 0.0])
+            _bucket = lat.group(2) or "unknown"
+            if _bucket == "plain":  # pre-rename alias: the same no-search bucket under its old name
+                _bucket = "no_search"
+            bacc = latency_buckets.setdefault(last_day, {}).setdefault(_bucket, [0, 0.0])
             bacc[0] += 1
             bacc[1] += float(lat.group(1))
             continue

@@ -642,6 +642,10 @@ class DiscordAgent(discord.Client):
             result = await agentmod.run(self.llm, system, user_msgs, self.enabled_tools, ctx,
                                         allow_silence=allow_silence, max_rounds=self.max_rounds,
                                         kind="reply")
+            # The latency bucket is stamped from the union of tools across every attempt in
+            # this turn (first try, ban retry, validation regen): a searched first attempt
+            # followed by a quiet regen still spent the search time.
+            turn_tools = set(result.tools or ())
             # Enforcement pass: if a permanently-banned catchphrase slipped through the prompt-level
             # cooldown, regenerate ONCE with the offender named. Costs one extra call, only when it fires.
             offender = self._violates_ban(result.text or "")
@@ -655,6 +659,7 @@ class DiscordAgent(discord.Client):
                 result = await agentmod.run(self.llm, retry_system, user_msgs, self.enabled_tools, ctx,
                                             allow_silence=allow_silence, max_rounds=self.max_rounds,
                                             kind="retry")
+                turn_tools |= set(result.tools or ())
                 if self._violates_ban(result.text or ""):
                     logger.info("ch%s retry still used a banned phrase; staying quiet", cid)
                     return
@@ -679,6 +684,7 @@ class DiscordAgent(discord.Client):
                 result = await agentmod.run(self.llm, system + validation_note(_violations), user_msgs,
                                             self.enabled_tools, ctx, allow_silence=allow_silence,
                                             max_rounds=self.max_rounds, kind="regen")
+                turn_tools |= set(result.tools or ())
             if not result.text:
                 return
             if (self._violates_ban(result.text) or self._too_repetitive(cid, result.text)
@@ -695,7 +701,7 @@ class DiscordAgent(discord.Client):
         _stamp = self._pending_receipt.get(cid)
         if _stamp is not None:
             self._pending_receipt[cid] = (
-                _stamp[0], "search" if "web_search" in (result.tools or ()) else "plain")
+                _stamp[0], "search" if "web_search" in turn_tools else "no_search")
         clean = await self._send_multi(channel, result.text, cap=target)
         if consume_budget:
             self.budget.record_speak(cid)
