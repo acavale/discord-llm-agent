@@ -10,7 +10,7 @@ under, so a later reader can tell whether a green smoke covers the tuple a
 switch would actually use.
 
 A green smoke is readiness, not authorization: switching the production model
-still waits for Adarsh's go-ahead (rollback contract, agreed 2026-12-06).
+still waits for the owner's go-ahead (rollback contract, agreed 2026-12-06).
 
 Usage:
   python scripts/smoke_check.py <path-to-config.yaml> --model MODEL
