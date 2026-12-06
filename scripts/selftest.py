@@ -1805,6 +1805,21 @@ async def main() -> int:
     assert _pe("same time tomorrow then", _tgt) == (False, "time")
     print("lane_router OK")
 
+    # smoke_verdict: the fallback smoke is strict -- every run of every core
+    # fixture must land on its exact clean tag set, or the smoke fails.
+    _spec2 = _ilu.spec_from_file_location("smoke_check", Path(__file__).with_name("smoke_check.py"))
+    _sc = _ilu.module_from_spec(_spec2)
+    _spec2.loader.exec_module(_sc)
+    assert _sc.fixture_passed("ssd-trap", ["thread:A", "bound-ok"])
+    assert not _sc.fixture_passed("ssd-trap", ["thread:A", "unbound-detail"])
+    assert not _sc.fixture_passed("who-said", ["silence"])
+    assert _sc.fixture_passed("absent-event", ["clean"])
+    _ok, _fail = _sc.verdict_for({"who-said": [["speaker:right"]], "opposite": [["position:right"]]})
+    assert _ok and _fail == []
+    _ok, _fail = _sc.verdict_for({"who-said": [["speaker:right"], ["speaker:wrong"]]})
+    assert not _ok and _fail == ["who-said"]
+    print("smoke_verdict OK")
+
     # thread_state_block: the rendered prompt form of the code-computed thread state.
     from discord_agent.context import thread_state_block as _tsb
     _tb = [_E2(seq=1, user="amy", content="lunch was great today everyone"),
