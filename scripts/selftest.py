@@ -1759,6 +1759,18 @@ async def main() -> int:
     _trail = _fv('"the patch broke my save file again" bravo said', _ctl)
     assert [v.kind for v in _trail] == ["quote"], _trail
     print("validator_controls_quote OK")
+    # Same-entry / full-span controls (Dot, 2026-12-06): a quote stitched
+    # across two of the speaker's own entries must flag, and a change past
+    # the sixth word must flag -- a prefix match is not a quote match.
+    _split = [_CtlEntry("iris", "the gate stays open"),
+              _CtlEntry("iris", "until the moon rises")]
+    _stitched = _fv('iris said "the gate stays open until the moon rises"', _split)
+    assert [v.kind for v in _stitched] == ["quote"], _stitched
+    _whole = [_CtlEntry("iris", "the gate stays open until the moon rises")]
+    assert _fv('iris said "the gate stays open until the moon rises"', _whole) == []
+    _late_change = _fv('iris said "the gate stays open until the sun rises"', _whole)
+    assert [v.kind for v in _late_change] == ["quote"], _late_change
+    print("validator_controls_quote_same_entry OK")
     assert _fv("see you friday at 9pm", _ctl) == []
     assert _fv("see you at 9:00 PM", _ctl) == []
     _bad_time = _fv("the call is at 7:30", _ctl)

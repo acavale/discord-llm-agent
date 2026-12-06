@@ -8,7 +8,9 @@ Three narrow checks, precision over recall:
   states; each claimed time must match a stated one (normalized, so '9pm'
   supports '9:00 PM'), not merely coexist with some other stated time.
 - quote: a quoted span of 4+ words that appears nowhere in the transcript;
-  a quote the draft pins on a specific speaker must be that speaker's words.
+  a quote the draft pins on a specific speaker must be that speaker's words,
+  in full, inside a single one of that speaker's entries (not stitched
+  across entries, and not matched on a prefix alone).
 
 Stage 1 is shadow-only: callers log the violations and send the draft
 unchanged. Stage 3 adds enforcement behind a config flag: the single-shot
@@ -150,25 +152,27 @@ def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
             seen_temporal.add(m.group(0).lower())
             out.append(Violation("time", m.group(0)))
 
-    transcript_text = " ".join(_norm_words(transcript))
-    by_speaker: dict[str, str] = {}
-    for e in entries:
-        key = (e.user or "").lower()
-        by_speaker[key] = (by_speaker.get(key, "") + " " + " ".join(_norm_words(e.content or ""))).strip()
+    entry_texts = [" ".join(_norm_words(e.content or "")) for e in entries]
+    by_speaker: dict[str, list[str]] = {}
+    for e, entry_text in zip(entries, entry_texts):
+        by_speaker.setdefault((e.user or "").lower(), []).append(entry_text)
     for m in _QUOTE_RE.finditer(draft):
         span = m.group(1) or m.group(2) or ""
         words = _norm_words(span)
         if len(words) < 4:
             continue
         probe = " ".join(words[:6])
+        full = " ".join(words)
         attributed = _attributed_speaker(draft, m.start(), m.end())
         if attributed is not None and attributed in by_speaker:
             # The draft pins these words on a specific speaker: they have to be
-            # that speaker's words, not just words somebody in the window wrote.
-            if probe not in by_speaker[attributed]:
+            # that speaker's words, in full, inside a single one of that
+            # speaker's entries -- not stitched across entries, and not
+            # matched on the first six words alone.
+            if not any(full in entry_text for entry_text in by_speaker[attributed]):
                 out.append(Violation("quote", f"{probe} (attributed to {attributed})"))
             continue
-        if probe not in transcript_text:
+        if not any(full in entry_text for entry_text in entry_texts):
             out.append(Violation("quote", probe))
 
     return out
