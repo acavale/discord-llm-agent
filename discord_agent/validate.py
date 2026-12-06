@@ -6,7 +6,8 @@ Three narrow checks, precision over recall:
   wants / ...) who never spoke in the transcript window.
 - time: the draft asserts a clock time or a weekday while the transcript
   contains no clock time and no weekday at all.
-- quote: a quoted span of 4+ words that appears nowhere in the transcript.
+- quote: a quoted span of 4+ words that appears nowhere in the transcript;
+  a quote the draft pins on a specific speaker must be that speaker's words.
 
 Stage 1 is shadow-only: callers log the violations and send the draft
 unchanged. Stage 3 adds enforcement behind a config flag: the single-shot
@@ -72,6 +73,25 @@ def validation_note(violations) -> str:
     )
 
 
+_ATTRIBUTION_VERBS = r"(?:said|says|told|asked|claimed|posted|mentioned|thinks|thought|wants|wanted)"
+_ATTRIBUTION_BEFORE_RE = re.compile(
+    r"\b([a-z][a-z0-9_]{1,24})\s+(?:just\s+)?" + _ATTRIBUTION_VERBS + r"\b[^\"“]{0,12}$", re.IGNORECASE)
+_ATTRIBUTION_AFTER_RE = re.compile(
+    r"^[^\"”]{0,12}?\b([a-z][a-z0-9_]{1,24})\s+(?:just\s+)?" + _ATTRIBUTION_VERBS + r"\b", re.IGNORECASE)
+
+
+def _attributed_speaker(draft: str, start: int, end: int) -> str | None:
+    """The speaker a quote is pinned on, from an adjacent 'name said' on either
+    side of the quote; None when the quote is unattributed."""
+    m = _ATTRIBUTION_BEFORE_RE.search(draft[max(0, start - 48):start])
+    if m:
+        return m.group(1).lower()
+    m = _ATTRIBUTION_AFTER_RE.search(draft[end:end + 48])
+    if m:
+        return m.group(1).lower()
+    return None
+
+
 def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
     """Violations in `text` against the transcript `entries` (objects with
     .user and .content). Pure and deterministic: no I/O, no model."""
@@ -98,12 +118,23 @@ def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
         out.append(Violation("time", draft_temporal.group(0)))
 
     transcript_text = " ".join(_norm_words(transcript))
+    by_speaker: dict[str, str] = {}
+    for e in entries:
+        key = (e.user or "").lower()
+        by_speaker[key] = (by_speaker.get(key, "") + " " + " ".join(_norm_words(e.content or ""))).strip()
     for m in _QUOTE_RE.finditer(draft):
         span = m.group(1) or m.group(2) or ""
         words = _norm_words(span)
         if len(words) < 4:
             continue
         probe = " ".join(words[:6])
+        attributed = _attributed_speaker(draft, m.start(), m.end())
+        if attributed is not None and attributed in by_speaker:
+            # The draft pins these words on a specific speaker: they have to be
+            # that speaker's words, not just words somebody in the window wrote.
+            if probe not in by_speaker[attributed]:
+                out.append(Violation("quote", f"{probe} (attributed to {attributed})"))
+            continue
         if probe not in transcript_text:
             out.append(Violation("quote", probe))
 

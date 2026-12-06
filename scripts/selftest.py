@@ -1738,6 +1738,28 @@ async def main() -> int:
         c.validation_enforced = False
     print("validation_enforcement OK")
 
+    # validator_controls (Phase 5 stage 3 groundwork, agreed with the Dot 2026-12-06):
+    # paired drafts against one scripted transcript. Good drafts pass, bad drafts fail,
+    # per pair -- the quote pair pins the words on the wrong speaker (the speaker DID
+    # talk, so the person check alone cannot catch it).
+    from discord_agent.validate import find_violations as _fv
+
+    class _CtlEntry:
+        def __init__(self, user, content):
+            self.user, self.content = user, content
+
+    _ctl = [_CtlEntry("alpha", "the patch broke my save file again"),
+            _CtlEntry("bravo", "raid is at 9pm on friday")]
+    assert _fv('alpha said "the patch broke my save file again"', _ctl) == []
+    _bad_quote = _fv('bravo said "the patch broke my save file again"', _ctl)
+    assert [v.kind for v in _bad_quote] == ["quote"], _bad_quote
+    assert _fv('yeah "the patch broke my save file again" is rough', _ctl) == []
+    _inv_quote = _fv('alpha said "the servers are shutting down forever"', _ctl)
+    assert [v.kind for v in _inv_quote] == ["quote"], _inv_quote
+    _trail = _fv('"the patch broke my save file again" bravo said', _ctl)
+    assert [v.kind for v in _trail] == ["quote"], _trail
+    print("validator_controls_quote OK")
+
     # thread_state_block: the rendered prompt form of the code-computed thread state.
     from discord_agent.context import thread_state_block as _tsb
     _tb = [_E2(seq=1, user="amy", content="lunch was great today everyone"),
