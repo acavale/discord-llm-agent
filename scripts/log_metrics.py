@@ -37,6 +37,7 @@ _LLM_CALL = re.compile(r"llm call: model=\S+ wall=([\d.]+)s prompt_tokens=(\d+|\
                        r"(?: load=([\d.]+)s prefill=([\d.]+)s decode=([\d.]+)s)?")
 _LLM_TURN = re.compile(r"llm turn: turn=\S+ kind=\S+ calls=(\d+) wall=([\d.]+)s")
 _LATENCY = re.compile(r"reply latency: ch\S+ receipt_to_first_send=([\d.]+)s(?: bucket=(\S+))?")
+_LANE = re.compile(r"lane-shadow: ch\S+ eligible=(True|False) reason=\S+ tools=(\S+)")
 _PARTS = re.compile(r"prompt parts: total_chars=(\d+) persona_chars=(\d+) memory_chars=(\d+) quirks_chars=(\d+) chatter_chars=(\d+)")
 
 # metric -> substrings that must ALL appear in the line
@@ -79,6 +80,7 @@ def analyze_log(lines: list[str]) -> OrderedDict[str, dict[str, float]]:
     turns: dict[str, list[float]] = {}  # day -> [turns, calls_sum, wall_sum]
     latency: dict[str, list[float]] = {}  # day -> [samples, seconds_sum]
     latency_buckets: dict[str, dict[str, list[float]]] = {}  # day -> bucket -> [samples, seconds_sum]
+    lane: dict[str, list[int]] = {}  # day -> [turns, eligible, eligible_with_tools]
     last_day: str | None = None
     for line in lines:
         m = _LINE.match(line)
@@ -102,6 +104,16 @@ def analyze_log(lines: list[str]) -> OrderedDict[str, dict[str, float]]:
             bacc[0] += 1
             bacc[1] += float(lat.group(1))
             continue
+        lane_m = _LANE.search(line)
+        if lane_m:
+            acc = lane.setdefault(last_day, [0, 0, 0])
+            acc[0] += 1
+            if lane_m.group(1) == "True":
+                acc[1] += 1
+                if lane_m.group(2) != "-":
+                    acc[2] += 1
+            continue
+
         part = _PARTS.search(line)
         if part:
             acc = parts.setdefault(last_day, [0, 0.0, 0.0, 0.0])
@@ -176,6 +188,11 @@ def analyze_log(lines: list[str]) -> OrderedDict[str, dict[str, float]]:
         for bucket, (n, total) in sorted(buckets.items()):
             days[day_name][f"reply_latency_{bucket}_samples"] = int(n)
             days[day_name][f"reply_latency_{bucket}_avg_s"] = round(total / n, 1)
+    for day_name, (n, elig, elig_tools) in lane.items():
+        day = days[day_name]
+        day["lane_shadow_turns"] = int(n)
+        day["lane_shadow_eligible"] = int(elig)
+        day["lane_shadow_eligible_with_tools"] = int(elig_tools)
     for day_name, kacc in kinds.items():
         day = days[day_name]
         for kind_name, count in sorted(kacc.items()):

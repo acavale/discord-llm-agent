@@ -1782,6 +1782,29 @@ async def main() -> int:
     assert _fv("that patch story is rough", _ctl) == []
     print("validator_controls_time OK")
 
+    # lane_router (plain-lane shadow, agreed with the Dot 2026-12-06): the router
+    # never acts, it only logs. Eligible = greetings/reactions/self-contained
+    # banter, and follow-ups whose reply target fully contains what they react to.
+    # Any question shape, time reference, link, length, or outside name/quote
+    # routes full.
+    from discord_agent.router import plain_eligible as _pe
+    assert _pe("lol that timing") == (True, "banter")
+    assert _pe("gg") == (True, "banter")
+    assert _pe("that was wild") == (True, "banter")
+    assert _pe("did you see it") == (False, "question")
+    assert _pe("check this https://example.com") == (False, "link")
+    assert _pe("x" * 201) == (False, "long")
+    assert _pe("wait, when did that happen") == (False, "question")
+    assert _pe("anyone else seeing this?") == (False, "question")
+    assert _pe("we still on for friday") == (False, "time")
+    assert _pe("see you at 7:30") == (False, "time")
+    _tgt = "the patch broke my save file again"
+    assert _pe("lol exactly that", _tgt) == (True, "followup")
+    assert _pe("Kale was right though", _tgt) == (False, "outside")
+    assert _pe('yeah "servers are shutting down" energy', _tgt) == (False, "outside")
+    assert _pe("same time tomorrow then", _tgt) == (False, "time")
+    print("lane_router OK")
+
     # thread_state_block: the rendered prompt form of the code-computed thread state.
     from discord_agent.context import thread_state_block as _tsb
     _tb = [_E2(seq=1, user="amy", content="lunch was great today everyone"),
@@ -1858,6 +1881,9 @@ async def main() -> int:
         _ll("2026-01-03 11:00:00,000", "llm call: model=m wall=20.0s prompt_tokens=3000 completion_tokens=70"),
         _ll("2026-01-03 12:00:00,000", "prompt parts: total_chars=4000 persona_chars=2000 memory_chars=1000 quirks_chars=500 chatter_chars=500"),
         _ll("2026-01-03 13:00:00,000", "prompt parts: total_chars=6000 persona_chars=2000 memory_chars=2000 quirks_chars=500 chatter_chars=700"),
+        _ll("2026-01-04 10:00:00,000", "lane-shadow: ch1 eligible=True reason=banter tools=-"),
+        _ll("2026-01-04 10:01:00,000", "lane-shadow: ch1 eligible=True reason=followup tools=web_search"),
+        _ll("2026-01-04 10:02:00,000", "lane-shadow: ch1 eligible=False reason=question tools=-"),
         "a line with no timestamp is ignored",
     ])
     _d1, _d2 = _days["2026-01-01"], _days["2026-01-02"]
@@ -1868,6 +1894,8 @@ async def main() -> int:
     assert _d3 == {"llm_calls": 2, "llm_wall_avg_s": 15.0, "llm_prompt_tokens_avg": 2000,
                    "prompt_parts": 2, "sys_chars_avg": 5000, "memory_chars_avg": 1500,
                    "chatter_chars_avg": 600}, _d3
+    assert _days["2026-01-04"] == {"lane_shadow_turns": 3, "lane_shadow_eligible": 2,
+                                    "lane_shadow_eligible_with_tools": 1}, _days["2026-01-04"]
     _pdays = _lm.analyze_log([
         _ll("2026-01-04 09:00:00,000", "schedule daily news digest post repeated skeleton 'x'; regenerating once"),
         _ll("2026-01-04 09:05:00,000", "schedule daily news digest post retry repeated skeleton 'x'; skipping the post"),

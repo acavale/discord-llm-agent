@@ -34,6 +34,7 @@ from .gate import Gate, RhythmBudget
 from .llm import LLM
 from .memory import MemberMemory, Quirks
 from .messages import Messages
+from .router import plain_eligible
 from .scheduler import Scheduler
 from .tools import ToolContext
 from .validate import find_violations, validation_note
@@ -708,6 +709,13 @@ class DiscordAgent(discord.Client):
                                 _cid, _delta, _bucket)
 
         clean = await self._send_multi(channel, result.text, cap=target, on_first_send=_on_first_send)
+        if clean and entries and not entries[-1].is_bot:
+            # Plain-lane shadow: log the router's call on the trigger that produced
+            # this reply, with the tools the full lane actually used. Never acted on.
+            _eligible, _lane_reason = plain_eligible(entries[-1].content,
+                                                     entries[-1].reply_to_text)
+            logger.info("lane-shadow: ch%s eligible=%s reason=%s tools=%s",
+                        cid, _eligible, _lane_reason, ",".join(sorted(turn_tools)) or "-")
         if consume_budget:
             self.budget.record_speak(cid)
         self.transcripts.add(cid, Entry(user="agent", content=clean, is_bot=True))
