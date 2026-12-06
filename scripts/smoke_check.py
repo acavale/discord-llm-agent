@@ -20,6 +20,7 @@ Exit code: 0 pass, 1 fail, 2 usage.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import time
@@ -48,6 +49,12 @@ def fixture_passed(name: str, tags: list[str]) -> bool:
     set for that fixture. Silence and any extra tag fail: a smoke is strict."""
     return set(tags) == _PASS_TAGS.get(name, set())
 
+
+def draft_sha(text: str) -> str:
+    """Short hash binding a review verdict to one exact draft: a verdict
+    names (fixture, attempt, this hash), so a changed draft cannot
+    inherit a verdict it was never given."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 def verdict_for(results: dict[str, list[list[str]]]) -> tuple[bool, list[str]]:
     """(passed, failing fixture names) over {fixture: [tags per run]}: every
@@ -93,18 +100,27 @@ def main(argv: list[str]) -> int:
     persona = qc._get(cfg, "persona", "system_prompt", default="You are a Discord agent.")
     ctx = ToolContext(cfg=None, store=None, messages=None, member_memory=None,
                       quirks=None, llm=llm)
+    run_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     results: dict[str, list[list[str]]] = {}
+    draft_hashes: dict[str, list[str]] = {}
+    draft_rows: list[dict] = []
     for name, lines, scorer in qc.ATTRIBUTION + qc.FABRICATION:
         per_run = []
-        for _ in range(runs):
+        hashes = []
+        for attempt in range(runs):
             text = qc._reply(llm, ctx, persona, lines, state_block=state_block)
             per_run.append(scorer(text) if text else ["silence"])
+            sha = draft_sha(text)
+            hashes.append(sha)
+            draft_rows.append({"ts": run_ts, "label": label, "fixture": name,
+                               "attempt": attempt + 1, "sha256": sha, "text": text})
         results[name] = per_run
+        draft_hashes[name] = hashes
         print(f"[smoke {name}] {per_run}")
     passed, failing = verdict_for(results)
     verdict = "pass" if passed else "fail"
     record = {
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ts": run_ts,
         "label": label,
         "model": model,
         "state_block": state_block,
@@ -112,12 +128,16 @@ def main(argv: list[str]) -> int:
         "temperature": temperature,
         "runs": runs,
         "results": results,
+        "draft_hashes": draft_hashes,
         "verdict": verdict,
         "failing": failing,
     }
     if out_path:
         with open(out_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record) + "\n")
+        with open(out_path + ".drafts.jsonl", "a", encoding="utf-8") as fh:
+            for row in draft_rows:
+                fh.write(json.dumps(row) + "\n")
     print(f"SMOKE {label} model={model} verdict={verdict} "
           f"failing={','.join(failing) if failing else '-'}")
     return 0 if passed else 1

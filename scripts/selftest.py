@@ -1818,6 +1818,9 @@ async def main() -> int:
     assert _ok and _fail == []
     _ok, _fail = _sc.verdict_for({"who-said": [["speaker:right"], ["speaker:wrong"]]})
     assert not _ok and _fail == ["who-said"]
+    assert _sc.draft_sha("abc") == _sc.draft_sha("abc")
+    assert _sc.draft_sha("abc") != _sc.draft_sha("abd")
+    assert len(_sc.draft_sha("abc")) == 16
     print("smoke_verdict OK")
 
     # thread_state_block: the rendered prompt form of the code-computed thread state.
