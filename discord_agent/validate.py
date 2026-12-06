@@ -4,8 +4,9 @@ transcript does not support.
 Three narrow checks, precision over recall:
 - person: a name the draft credits with speech or thought (said / thinks /
   wants / ...) who never spoke in the transcript window.
-- time: the draft asserts a clock time or a weekday while the transcript
-  contains no clock time and no weekday at all.
+- time: the draft asserts a clock time or a weekday the transcript never
+  states; each claimed time must match a stated one (normalized, so '9pm'
+  supports '9:00 PM'), not merely coexist with some other stated time.
 - quote: a quoted span of 4+ words that appears nowhere in the transcript;
   a quote the draft pins on a specific speaker must be that speaker's words.
 
@@ -92,6 +93,29 @@ def _attributed_speaker(draft: str, start: int, end: int) -> str | None:
     return None
 
 
+def _clock_norm(token: str) -> tuple[int, int] | None:
+    """Normalize one clock token ('9pm', '9:00 PM', '21:00') to (hour24, minute)."""
+    m = re.match(r"\s*(\d{1,2})(?::(\d{2}))?\s*([ap]m)?\s*$", token, re.IGNORECASE)
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2) or 0)
+    ampm = (m.group(3) or "").lower()
+    if ampm == "pm" and hour < 12:
+        hour += 12
+    elif ampm == "am" and hour == 12:
+        hour = 0
+    return (hour, minute)
+
+
+def _clock_set(text: str) -> set[tuple[int, int]]:
+    out = set()
+    for m in _CLOCK_RE.finditer(text or ""):
+        norm = _clock_norm(m.group(0))
+        if norm is not None:
+            out.add(norm)
+    return out
+
+
 def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
     """Violations in `text` against the transcript `entries` (objects with
     .user and .content). Pure and deterministic: no I/O, no model."""
@@ -113,9 +137,18 @@ def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
         seen_people.add(name)
         out.append(Violation("person", f"{name} {m.group(2).lower()}"))
 
-    draft_temporal = _CLOCK_RE.search(draft) or _WEEKDAY_RE.search(draft)
-    if draft_temporal and not (_CLOCK_RE.search(transcript) or _WEEKDAY_RE.search(transcript)):
-        out.append(Violation("time", draft_temporal.group(0)))
+    known_times = _clock_set(transcript)
+    known_days = {m.group(0).lower() for m in _WEEKDAY_RE.finditer(transcript)}
+    seen_temporal: set[str] = set()
+    for m in _CLOCK_RE.finditer(draft):
+        norm = _clock_norm(m.group(0))
+        if norm is not None and norm not in known_times and m.group(0).lower() not in seen_temporal:
+            seen_temporal.add(m.group(0).lower())
+            out.append(Violation("time", m.group(0)))
+    for m in _WEEKDAY_RE.finditer(draft):
+        if m.group(0).lower() not in known_days and m.group(0).lower() not in seen_temporal:
+            seen_temporal.add(m.group(0).lower())
+            out.append(Violation("time", m.group(0)))
 
     transcript_text = " ".join(_norm_words(transcript))
     by_speaker: dict[str, str] = {}

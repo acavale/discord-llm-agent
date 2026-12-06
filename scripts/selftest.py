@@ -1759,6 +1759,16 @@ async def main() -> int:
     _trail = _fv('"the patch broke my save file again" bravo said', _ctl)
     assert [v.kind for v in _trail] == ["quote"], _trail
     print("validator_controls_quote OK")
+    assert _fv("see you friday at 9pm", _ctl) == []
+    assert _fv("see you at 9:00 PM", _ctl) == []
+    _bad_time = _fv("the call is at 7:30", _ctl)
+    assert [v.kind for v in _bad_time] == ["time"], _bad_time
+    _bad_day = _fv("lets move it to monday", _ctl)
+    assert [v.kind for v in _bad_day] == ["time"], _bad_day
+    _bare = [_CtlEntry("alpha", "no times here at all")]
+    assert [v.kind for v in _fv("meet at 5pm", _bare)] == ["time"]
+    assert _fv("that patch story is rough", _ctl) == []
+    print("validator_controls_time OK")
 
     # thread_state_block: the rendered prompt form of the code-computed thread state.
     from discord_agent.context import thread_state_block as _tsb
