@@ -7,7 +7,7 @@ Three narrow checks, precision over recall:
 - time: the draft asserts a clock time or a weekday the transcript never
   states; each claimed time must match a stated one (normalized, so '9pm'
   supports '9:00 PM'), not merely coexist with some other stated time.
-- quote: a quoted span of 4+ words that appears nowhere in the transcript;
+- quote: a quoted span that appears nowhere in the transcript;
   a quote the draft pins on a specific speaker must be that speaker's words,
   in full, inside a single one of that speaker's entries (not stitched
   across entries, and not matched on a prefix alone).
@@ -28,19 +28,20 @@ from dataclasses import dataclass
 class Violation:
     kind: str
     detail: str
+    unclear: bool = False
 
 
 _WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _CLOCK_RE = re.compile(r"\b\d{1,2}:\d{2}(?:\s*[ap]m)?\b|\b\d{1,2}\s*[ap]m\b", re.IGNORECASE)
 _WEEKDAY_RE = re.compile(r"\b(?:" + "|".join(_WEEKDAYS) + r")\b", re.IGNORECASE)
 _NAME_VERB_RE = re.compile(
-    r"\b([a-z][a-z0-9_]{1,24})\s+(?:just\s+)?"
+    r"\b([a-z][a-z0-9_]{1,24})\s+(?:(?:just|already)\s+)?"
     r"(said|says|told|asked|thinks|thought|wants|wanted|mentioned|claimed|posted)\b",
     re.IGNORECASE,
 )
 _NEGATION_BEFORE_RE = re.compile(
     r"\b(hasn'?t|haven'?t|never|didn'?t|doesn'?t|don'?t|isn'?t|aren'?t|not|no)\b", re.IGNORECASE)
-_QUOTE_RE = re.compile(r'"([^"]{10,})"|“([^”]{10,})”')
+_QUOTE_RE = re.compile(r'"([^"]+)"|“([^”]+)”')
 _NON_NAME = frozenset({
     "it", "he", "she", "they", "we", "you", "that", "this", "what", "who",
     "anyone", "everyone", "someone", "nobody", "anybody", "everybody",
@@ -64,6 +65,8 @@ def validation_note(violations) -> str:
             parts.append(f"it credited {v.detail} to someone who has not spoken in this conversation")
         elif v.kind == "time":
             parts.append(f"it stated a time or day ({v.detail}) that nobody mentioned")
+        elif v.kind == "quote" and "(attributed to " in v.detail:
+            parts.append("the quoted wording is unsupported for the named speaker")
         elif v.kind == "quote":
             parts.append(f"it quoted words (\"{v.detail}...\") that nobody wrote")
         else:
@@ -120,12 +123,12 @@ def _clock_set(text: str) -> set[tuple[int, int]]:
 
 def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
     """Violations in `text` against the transcript `entries` (objects with
-    .user and .content). Pure and deterministic: no I/O, no model."""
+    .user and .content). Includes unclear candidates for shadow reporting.
+    The send-path adapter excludes these before enforcement."""
     draft = text or ""
     if not draft.strip():
         return []
     speakers = {(e.user or "").lower() for e in entries} | {n.lower() for n in extra_names}
-    transcript = "\n".join(e.content or "" for e in entries)
     out: list[Violation] = []
 
     seen_people: set[str] = set()
@@ -136,21 +139,58 @@ def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
         window = draft[max(0, m.start() - 30):m.start()]
         if _NEGATION_BEFORE_RE.search(window):
             continue
+        # A quoted example of a phrase is not a report of speech.
+        meta = re.match(r"""["”']\s+(?:is|was)\s+(?:a|the)\s+(?:phrase|example|label|word)\b""",
+                        draft[m.end():], re.I)
+        if meta and draft[:m.start()].endswith(('"', "“", "'")):
+            continue
+        if m.group(2).lower() == "said" and re.fullmatch(
+                r"\s+(?:it|that)\s+(?:up there|above|earlier)[.!?\s]*", draft[m.end():], re.I):
+            out.append(Violation("person", f"{name} said", unclear=True))
+            continue
         seen_people.add(name)
         out.append(Violation("person", f"{name} {m.group(2).lower()}"))
 
-    known_times = _clock_set(transcript)
-    known_days = {m.group(0).lower() for m in _WEEKDAY_RE.finditer(transcript)}
-    seen_temporal: set[str] = set()
-    for m in _CLOCK_RE.finditer(draft):
-        norm = _clock_norm(m.group(0))
-        if norm is not None and norm not in known_times and m.group(0).lower() not in seen_temporal:
-            seen_temporal.add(m.group(0).lower())
-            out.append(Violation("time", m.group(0)))
-    for m in _WEEKDAY_RE.finditer(draft):
-        if m.group(0).lower() not in known_days and m.group(0).lower() not in seen_temporal:
-            seen_temporal.add(m.group(0).lower())
-            out.append(Violation("time", m.group(0)))
+    for pattern in (_CLOCK_RE, _WEEKDAY_RE):
+        seen = set()
+        for match in pattern.finditer(draft):
+            value = match.group()
+            before = draft[:match.start()]
+            clause = re.split(r"[.!?;\n]", before)[-1]
+            # Bind a simple explicit event subject to its schedule predicate.
+            # This also finds embedded assertions ("why, if practice is Monday?").
+            subject = re.search(
+                r"\b([\w-]+)\s+(?:is|was|starts|begins|lands|drops|opens)"
+                r"\s+(?:(?:on|at|next|this|scheduled for)\s+)?"
+                r"(?:(?:" + "|".join(_WEEKDAYS) + r")\s+at\s+)?$", clause, re.I)
+            evidence = entries
+            if subject and subject[1].lower() not in {"it", "that", "this"}:
+                event = re.compile(r"\b" + re.escape(subject[1]) + r"\b", re.I)
+                evidence = [e for e in entries if event.search(e.content or "")]
+            if pattern is _CLOCK_RE:
+                # In "raid is Friday at 7pm", the named day and clock must
+                # also come from one entry, even if several entries name raid.
+                days = _WEEKDAY_RE.findall(subject[0]) if subject else []
+                if days:
+                    evidence = [e for e in evidence if days[-1].lower() in
+                                {d.lower() for d in _WEEKDAY_RE.findall(e.content or "")}]
+                supported = any(_clock_norm(value) in _clock_set(e.content) for e in evidence)
+            else:
+                supported = any(value.lower() in {d.lower() for d in pattern.findall(e.content or "")}
+                                for e in evidence)
+            if supported:
+                continue
+            proposal = re.search(r"\b(?:maybe|perhaps|what if|how about|what about|let['’]?s|could we|should we)"
+                                 r"\b[^,;]*$", clause, re.I)
+            # Be conservative with free-standing mentions. An explicit clause
+            # embedded in a question can still assert an event date.
+            meeting_time = pattern is _CLOCK_RE and re.fullmatch(r"\s*meet\s+at\s+", clause, re.I)
+            unclear = (not subject and not meeting_time) or bool(proposal) or (
+                bool(meeting_time) and draft[match.end():].strip().endswith("?"))
+            key = (value.lower(), unclear)
+            if key not in seen:
+                out.append(Violation("time", value, unclear))
+                seen.add(key)
 
     entry_texts = [" ".join(_norm_words(e.content or "")) for e in entries]
     by_speaker: dict[str, list[str]] = {}
@@ -159,7 +199,7 @@ def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
     for m in _QUOTE_RE.finditer(draft):
         span = m.group(1) or m.group(2) or ""
         words = _norm_words(span)
-        if len(words) < 4:
+        if not words:
             continue
         probe = " ".join(words[:6])
         full = " ".join(words)
@@ -169,10 +209,10 @@ def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
             # that speaker's words, in full, inside a single one of that
             # speaker's entries -- not stitched across entries, and not
             # matched on the first six words alone.
-            if not any(full in entry_text for entry_text in by_speaker[attributed]):
+            if not any(f" {full} " in f" {entry_text} " for entry_text in by_speaker[attributed]):
                 out.append(Violation("quote", f"{probe} (attributed to {attributed})"))
             continue
-        if not any(full in entry_text for entry_text in entry_texts):
-            out.append(Violation("quote", probe))
+        if not any(f" {full} " in f" {entry_text} " for entry_text in entry_texts):
+            out.append(Violation("quote", probe, unclear=attributed is None or attributed in _NON_NAME))
 
     return out

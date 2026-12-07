@@ -1782,6 +1782,44 @@ async def main() -> int:
     assert _fv("that patch story is rough", _ctl) == []
     print("validator_controls_time OK")
 
+    # Exercise the same filtering boundary as both delivery paths.
+    from unittest import TestCase
+    _schedule = [_CtlEntry("iris", "raid is Friday at 9pm"),
+                 _CtlEntry("lee", "practice is Monday at 7pm")]
+    def actionable(draft, entries=_schedule):
+        return [v.kind for v in c._violations_for(draft, entries)]
+
+    with TestCase().assertLogs("discord_agent.discord_app", level="INFO") as captured:
+        assert actionable("How about Tuesday instead?") == []
+        assert actionable('I call it "a ferry ballet".') == []
+        assert actionable('The expression "Mira said" is a phrase.') == []
+    assert all("validate-unclear:" in row for row in captured.output)
+    assert actionable("Can you bring snacks since raid is Monday?") == ["time"]
+    assert actionable("Raid is Friday at 7pm.") == ["time"]
+    _two_raids = [*_schedule, _CtlEntry("lee", "raid is Monday at 7pm")]
+    assert actionable("Raid is Friday at 7pm.", _two_raids) == ["time"]
+    assert actionable("Raid is Friday at 9:00 PM.") == []
+    _words = [_CtlEntry("iris", "blue sail"), _CtlEntry("lee", "ready")]
+    assert actionable('Lee said "blue sail".', _words) == ["quote"]
+    assert actionable('Iris said "blue sail".', _words) == []
+    assert actionable('Mira said we should leave.', _words) == ["person"]
+    _bravo = [_CtlEntry("bravo", "raid is Friday at 9pm")]
+    for draft, kind in [("that leaves you sunday?", "time"), ('I call it "a ferry ballet".', "quote")]:
+        with TestCase().assertLogs("discord_agent.discord_app", level="INFO") as one:
+            assert actionable(draft, _bravo) == []
+        assert len(one.output) == 1 and f"validate-unclear: kind={kind}" in one.output[0]
+    for draft in ("bravo already said it up there", "friday 9, bravo already said it up there..."):
+        with TestCase().assertNoLogs("discord_agent.discord_app", level="INFO"):
+            assert actionable(draft, _bravo) == []
+    _reference = [_CtlEntry("iris", "ask bravo")]
+    with TestCase().assertLogs("discord_agent.discord_app", level="INFO") as one:
+        assert actionable("bravo already said it up there", _reference) == []
+    assert "validate-unclear: kind=person" in one.output[0]
+    _claim = c._violations_for("bravo already said the ferry sank", _reference)
+    assert [(v.kind, v.detail) for v in _claim] == [("person", "bravo said")]
+    assert actionable("meet at 5pm", _reference) == ["time"]
+    print("validator_claim_classification OK")
+
     # lane_router (plain-lane shadow, agreed with the Dot 2026-12-06): the router
     # never acts, it only logs. Eligible = greetings/reactions/self-contained
     # banter, and follow-ups whose reply target fully contains what they react to.

@@ -852,7 +852,11 @@ class DiscordAgent(discord.Client):
     def _violations_for(self, text: str, entries) -> list:
         """Draft-validation violations in `text` against `entries`; never raises."""
         try:
-            return find_violations(text, entries, extra_names=self.name_aliases)
+            findings = find_violations(text, entries, extra_names=self.name_aliases)
+            for finding in findings:
+                if finding.unclear:
+                    logger.info("validate-unclear: kind=%s", finding.kind)
+            return [finding for finding in findings if not finding.unclear]
         except Exception:
             return []
 
