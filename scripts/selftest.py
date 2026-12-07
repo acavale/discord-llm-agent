@@ -1890,6 +1890,10 @@ async def main() -> int:
     _facts["smoke"] = {"ts": "t", "label": "production", "model": "shitbot-brain-qwen4",
                        "verdict": "pass", "state_block": True}
     assert "coverage is partial" in _snap.build_snapshot(_facts)
+    with tempfile.TemporaryDirectory() as _td:
+        _stamp_file = Path(_td) / "deploy-stamp.json"
+        _stamp_file.write_bytes(b'\xef\xbb\xbf{"head": "aaa111", "deployed_epoch": 1000.0}')
+        assert _snap._read_json(_stamp_file)["head"] == "aaa111"
     print("snapshot OK")
 
     # smoke_verdict: the fallback smoke is strict -- every run of every core

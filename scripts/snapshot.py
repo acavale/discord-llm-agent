@@ -114,7 +114,9 @@ def build_snapshot(f: dict) -> str:
 
 def _read_json(path: Path):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        # utf-8-sig: the deploy stamp is written by PowerShell, whose UTF-8
+        # carries a BOM that plain utf-8 json parsing rejects.
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception:
         return None
 
