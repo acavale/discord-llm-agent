@@ -121,6 +121,27 @@ def _clock_set(text: str) -> set[tuple[int, int]]:
     return out
 
 
+_EVENT_VERB = r"\s+(?:is|was|starts|begins|lands|drops|opens)\s+"
+_TIME_VALUE = rf"(?:{_WEEKDAY_RE.pattern}(?:\s+at\s+(?:{_CLOCK_RE.pattern}))?|{_CLOCK_RE.pattern})"
+_SCHEDULE_CLAUSE = re.compile(
+    rf"([\w-]+){_EVENT_VERB}(?:(?:on|at|next|this|scheduled for)\s+)?{_TIME_VALUE}"
+    rf"(?:\s+(?:and|or)\s+{_TIME_VALUE})*", re.I)
+_EVENT_BREAK = re.compile(rf"(?:\s+and\s+|;\s*|,\s*(?:and\s+)?)(?=[\w-]+{_EVENT_VERB})", re.I)
+
+
+def _schedule_evidence(text: str) -> list[str]:
+    """Separate only complete schedule clauses with explicit single-word subjects.
+    Keep coordinated times together. Pronouns, ellipsis and mixed prose retain
+    the entry-level fallback: they do not establish a new event boundary.
+    """
+    clauses = _EVENT_BREAK.split(text.strip().rstrip(".!"))
+    if len(clauses) > 1:
+        matches = [_SCHEDULE_CLAUSE.fullmatch(clause) for clause in clauses]
+        if all(m and m[1].lower() not in {"it", "that", "this", "they"} for m in matches):
+            return clauses
+    return [text]
+
+
 def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
     """Violations in `text` against the transcript `entries` (objects with
     .user and .content). Includes unclear candidates for shadow reporting.
@@ -151,6 +172,7 @@ def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
         seen_people.add(name)
         out.append(Violation("person", f"{name} {m.group(2).lower()}"))
 
+    schedule_texts = [part for e in entries for part in _schedule_evidence(e.content or "")]
     for pattern in (_CLOCK_RE, _WEEKDAY_RE):
         seen = set()
         for match in pattern.finditer(draft):
@@ -163,21 +185,21 @@ def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
                 r"\b([\w-]+)\s+(?:is|was|starts|begins|lands|drops|opens)"
                 r"\s+(?:(?:on|at|next|this|scheduled for)\s+)?"
                 r"(?:(?:" + "|".join(_WEEKDAYS) + r")\s+at\s+)?$", clause, re.I)
-            evidence = entries
+            evidence = schedule_texts
             if subject and subject[1].lower() not in {"it", "that", "this"}:
                 event = re.compile(r"\b" + re.escape(subject[1]) + r"\b", re.I)
-                evidence = [e for e in entries if event.search(e.content or "")]
+                evidence = [part for part in schedule_texts if event.search(part)]
             if pattern is _CLOCK_RE:
                 # In "raid is Friday at 7pm", the named day and clock must
                 # also come from one entry, even if several entries name raid.
                 days = _WEEKDAY_RE.findall(subject[0]) if subject else []
                 if days:
-                    evidence = [e for e in evidence if days[-1].lower() in
-                                {d.lower() for d in _WEEKDAY_RE.findall(e.content or "")}]
-                supported = any(_clock_norm(value) in _clock_set(e.content) for e in evidence)
+                    evidence = [part for part in evidence if days[-1].lower() in
+                                {d.lower() for d in _WEEKDAY_RE.findall(part)}]
+                supported = any(_clock_norm(value) in _clock_set(part) for part in evidence)
             else:
-                supported = any(value.lower() in {d.lower() for d in pattern.findall(e.content or "")}
-                                for e in evidence)
+                supported = any(value.lower() in {d.lower() for d in pattern.findall(part)}
+                                for part in evidence)
             if supported:
                 continue
             proposal = re.search(r"\b(?:maybe|perhaps|what if|how about|what about|let['’]?s|could we|should we)"

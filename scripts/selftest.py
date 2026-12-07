@@ -1818,6 +1818,16 @@ async def main() -> int:
     _claim = c._violations_for("bravo already said the ferry sank", _reference)
     assert [(v.kind, v.detail) for v in _claim] == [("person", "bravo said")]
     assert actionable("meet at 5pm", _reference) == ["time"]
+    _shared = [_CtlEntry("iris", "raid is Friday at 9pm and practice is Monday at 7pm")]
+    assert actionable("raid is Monday at 7pm", _shared) == ["time", "time"]
+    assert actionable("raid is Friday at 9pm", _shared) == []
+    assert actionable("practice is Monday at 7pm", _shared) == []
+    _coordinated = [_CtlEntry("iris", "raid is Friday and Monday and practice is Tuesday")]
+    assert actionable("raid is Monday", _coordinated) == []
+    assert actionable("raid is Tuesday", _coordinated) == ["time"]
+    _elliptical = [_CtlEntry("iris", "raid is Friday and again Monday")]
+    assert actionable("raid is Monday", _elliptical) == []
+    print("validator_single_entry_schedule OK")
     print("validator_claim_classification OK")
 
     # lane_router (plain-lane shadow, agreed with the Dot 2026-12-06): the router
