@@ -1830,6 +1830,52 @@ async def main() -> int:
     print("validator_single_entry_schedule OK")
     print("validator_claim_classification OK")
 
+    # supersession (queue gate contract, fixtures before the gate, agreed
+    # 2026-12-06/07): the delta batch is judged together, per event. A clear
+    # correction = the batch states a complete alternative schedule (one day,
+    # one clock) that differs from the draft's claim; action is regenerate
+    # ONCE with the correcting ids recorded. Partial or ambiguous batches
+    # send the draft; a draft that already regenerated always sends.
+    from collections import namedtuple as _nt
+
+    from discord_agent.supersede import supersession_decision as _sd
+    _Delta = _nt("_Delta", ["id", "user", "content"])
+    # Joint raid correction: neither message alone states the new schedule;
+    # the batch does (day from one, clock from the other) -> regenerate once,
+    # both ids recorded.
+    _joint = _sd("raid is Friday at 9pm", [
+        _Delta("m1", "iris", "raid is Saturday"),
+        _Delta("m2", "kale", "raid starts at 8pm"),
+    ])
+    assert _joint.action == "regenerate" and _joint.correcting_ids == ("m1", "m2"), _joint
+    # A single complete correction also regenerates, with its own id only.
+    _solo = _sd("raid is Friday at 9pm", [_Delta("m3", "iris", "raid is Sunday at 8pm")])
+    assert _solo.action == "regenerate" and _solo.correcting_ids == ("m3",), _solo
+    # Saturday near-miss: identical day and clock under a DIFFERENT event is
+    # not a correction of the draft's claim -> send original.
+    assert _sd("raid is Saturday at 9pm",
+               [_Delta("m4", "iris", "practice is Saturday at 9pm")]).action == "send"
+    # Restating the draft's own claim changes nothing -> send.
+    assert _sd("raid is Saturday at 9pm",
+               [_Delta("m5", "iris", "raid is Saturday at 9pm")]).action == "send"
+    # A partial correction (day only) is ambiguous: the time may have moved
+    # with it -> send (ambiguity defaults to sending).
+    assert _sd("raid is Friday at 9pm",
+               [_Delta("m6", "iris", "raid is Saturday")]).action == "send"
+    # A batch that contradicts itself (two different days) is ambiguous.
+    assert _sd("raid is Friday at 9pm", [
+        _Delta("m7", "iris", "raid is Saturday at 8pm"),
+        _Delta("m8", "kale", "raid is Sunday at 8pm"),
+    ]).action == "send"
+    # Chatter with no schedule claim, and a draft with no claim, both send.
+    assert _sd("raid is Friday at 9pm", [_Delta("m9", "iris", "lol nice")]).action == "send"
+    assert _sd("see you there", [_Delta("m10", "iris", "raid is Sunday at 8pm")]).action == "send"
+    # The regeneration is spent: even a clear correction sends after it.
+    assert _sd("raid is Friday at 9pm",
+               [_Delta("m11", "iris", "raid is Sunday at 8pm")],
+               already_regenerated=True).action == "send"
+    print("supersession OK")
+
     # lane_router (plain-lane shadow, agreed with the Dot 2026-12-06): the router
     # never acts, it only logs. Eligible = greetings/reactions/self-contained
     # banter, and follow-ups whose reply target fully contains what they react to.
