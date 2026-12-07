@@ -6,10 +6,11 @@ lane is safe to ship. Conservative by design: any doubt routes full.
 
 Eligibility (agreed with the Dot, 2026-12-06): greetings, reactions, and
 self-contained banter are plain-eligible. A follow-up is eligible only when its
-reply target fully contains what it reacts to. Any question shape, any time
-reference, any link, a long message, or a name/quote pulled from outside the
-reply target routes full. The router runs AFTER the should-reply decision; it
-never changes how often the bot speaks, only how a reply would be generated.
+reply target fully contains what it reacts to. Any question shape, any
+imperative, any time reference, any link, a long message, or a name/quote
+pulled from outside the reply target routes full. The router runs AFTER the
+should-reply decision; it never changes how often the bot speaks, only how a
+reply would be generated.
 """
 from __future__ import annotations
 
@@ -34,6 +35,32 @@ _OPENERS = frozenset({
     "yeah", "yes", "lol", "lmao", "nice", "true", "fair", "same", "mood",
     "real", "okay", "well", "damn", "holy", "wow", "oh", "no",
 })
+# Imperative guard: a message that orders the bot to do something needs the
+# full lane even when it carries no question shape ("post the news"). Leading
+# address and politeness markers are stripped before the first real word is
+# matched, so "shitbot, post the news" and "please post the news" land the
+# same. Conservative like the rest of the router: slang that opens with one of
+# these verbs ("say less") counts as imperative in shadow; the by-eye sample
+# in the three-piece report is where that gets caught before any lane ships.
+_MARKERS = frozenset({
+    "please", "hey", "yo", "ok", "okay", "so", "well",
+    "shitbot", "bot", "clanker",
+})
+_MENTION_RE = re.compile(r"^\s*<@!?\d+>\s*")
+_COMMAND_VERBS = frozenset({
+    "add", "check", "count", "create", "explain", "find", "give", "list",
+    "look", "make", "play", "post", "put", "remind", "roast", "say",
+    "search", "send", "show", "stop", "summarize", "tell", "translate",
+    "write",
+})
+
+
+def _imperative(low: str) -> bool:
+    words = [w.strip(".,!:'\"") for w in _MENTION_RE.sub("", low).split()]
+    i = 0
+    while i < len(words) and words[i] in _MARKERS:
+        i += 1
+    return i < len(words) and words[i] in _COMMAND_VERBS
 
 
 def plain_eligible(text: str, target_text: str | None = None) -> tuple[bool, str]:
@@ -49,6 +76,8 @@ def plain_eligible(text: str, target_text: str | None = None) -> tuple[bool, str
         return False, "long"
     if "?" in t or _QWORD_RE.search(low) or _AUX_START_RE.search(low):
         return False, "question"
+    if _imperative(low):
+        return False, "imperative"
     if _TIME_RE.search(low):
         return False, "time"
     if target_text is not None:

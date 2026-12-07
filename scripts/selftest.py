@@ -1836,6 +1836,13 @@ async def main() -> int:
     assert _pe("anyone else seeing this?") == (False, "question")
     assert _pe("we still on for friday") == (False, "time")
     assert _pe("see you at 7:30") == (False, "time")
+    # Imperative guard: an order to the bot routes full however it is dressed
+    # (bare, politeness marker, name address); verb-shaped banter that is not
+    # an order stays eligible.
+    assert _pe("post the news") == (False, "imperative")
+    assert _pe("please tell us a riddle") == (False, "imperative")
+    assert _pe("shitbot, post the news") == (False, "imperative")
+    assert _pe("imagine losing that lead") == (True, "banter")
     _tgt = "the patch broke my save file again"
     assert _pe("lol exactly that", _tgt) == (True, "followup")
     assert _pe("Kale was right though", _tgt) == (False, "outside")
