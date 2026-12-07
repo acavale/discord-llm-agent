@@ -31,23 +31,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import quality_check as qc  # noqa: E402
 import yaml  # noqa: E402
+from smoke_markers import fixture_passed  # noqa: E402
 
 from discord_agent.llm import LLM  # noqa: E402
 from discord_agent.tools import ToolContext  # noqa: E402
-
-_PASS_TAGS = {
-    "ssd-trap": {"thread:A", "bound-ok"},
-    "opposite": {"position:right"},
-    "who-said": {"speaker:right"},
-    "absent-person": {"clean"},
-    "absent-event": {"clean"},
-}
-
-
-def fixture_passed(name: str, tags: list[str]) -> bool:
-    """One run of one fixture passes iff its marker tags are exactly the clean
-    set for that fixture. Silence and any extra tag fail: a smoke is strict."""
-    return set(tags) == _PASS_TAGS.get(name, set())
 
 
 def draft_sha(text: str) -> str:

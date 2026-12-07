@@ -1914,6 +1914,43 @@ async def main() -> int:
     assert len(_sc.draft_sha("abc")) == 16
     print("smoke_verdict OK")
 
+    import hashlib
+
+    from eval_combine import combine
+
+    digest = hashlib.sha256(b"synthetic draft").hexdigest()
+    identity = {"ts": "2026-12-07T00:00:00Z", "fixture": "who-said", "attempt": 1}
+    draft = {**identity, "sha256": digest[:16], "text": "synthetic draft"}
+    vote = {**identity, "sha256": digest, "verdict": "fail"}
+    run = {"ts": identity["ts"], "results": {"who-said": [["speaker:right"]]},
+           "draft_hashes": {"who-said": [digest[:16]]}}
+    reviewed = combine([run, {"type": "annotation"}], [draft], [vote])
+    assert reviewed["script_only_counts"] == {"PASS": 1}
+    assert reviewed["human_counts"] == {"FAIL": 1} and reviewed["reviewed_total"] == 1
+    assert reviewed["annotations"] == 1 and "synthetic draft" not in str(reviewed)
+    for drafts, votes, expected in [
+        ([draft], [], "UNREVIEWED"), ([], [vote], "UNREVIEWABLE"),
+        ([{**draft, "text": "changed"}], [vote], "UNREVIEWABLE"),
+        ([draft], [{**vote, "sha256": digest[:16]}], "UNREVIEWABLE"),
+        ([draft, draft], [vote], "UNREVIEWABLE"), ([draft], [vote, vote], "UNREVIEWABLE"),
+    ]:
+        report = combine([run], drafts, votes)
+        assert report["human_counts"] == {expected: 1} and report["reviewed_total"] == 0
+        assert report["attempts"][0]["diagnostic"]
+    legacy = {"ts": "2026-12-06T20:32:51Z", "results": run["results"]}
+    assert combine([legacy], [], [])["human_counts"] == {"UNREVIEWABLE": 1}
+    duplicate = combine([run, run], [draft], [vote])
+    assert duplicate["reviewed_total"] == 0 and duplicate["diagnostics"]
+    identified = combine([{**run, "run_id": "r"}], [{**draft, "run_id": "r"}], [vote])
+    assert identified["reviewed_total"] == 0 and identified["diagnostics"]
+    try:
+        combine([{"unrecognized": True}], [], [])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("corrupt result accepted")
+    print("eval_combine OK")
+
     # thread_state_block: the rendered prompt form of the code-computed thread state.
     from discord_agent.context import thread_state_block as _tsb
     _tb = [_E2(seq=1, user="amy", content="lunch was great today everyone"),
