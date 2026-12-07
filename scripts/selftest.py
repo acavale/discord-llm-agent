@@ -1860,6 +1860,38 @@ async def main() -> int:
     assert _pe("same time tomorrow then", _tgt) == (False, "time")
     print("lane_router OK")
 
+    # snapshot (transfer state, settled 2026-12-07): serving is evidenced by
+    # the deploy stamp plus a login line after it, never by the checkout. The
+    # checkout-ahead case must show both values without conflating them.
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("snapshot_mod",
+                                         os.path.join(os.path.dirname(__file__), "snapshot.py"))
+    _snap = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_snap)
+    _stamp = {"head": "aaa111", "deployed_epoch": 1000.0}
+    assert _snap.assess_serving(_stamp, 2000.0)[0] == "aaa111"
+    assert _snap.assess_serving(_stamp, 500.0)[0] == "running build unverified"
+    assert _snap.assess_serving(None, 2000.0)[0] == "running build unverified"
+    _facts = {"generated_at": "2026-12-07T00:00:00Z", "stamp": _stamp,
+              "login_epoch": 2000.0, "login_iso": "2026-12-07T00:33:20Z",
+              "checkout_head": "bbb222", "serving_model": "shitbot-brain-qwen4",
+              "serving_digest": "a" * 64, "fallback_digest": "b" * 64,
+              "state_block": True, "enforce_validation": False,
+              "smoke": {"ts": "2026-12-07T06:28:50Z", "label": "fallback",
+                        "model": "shitbot-brain-q4", "verdict": "fail",
+                        "state_block": True},
+              "tasks": [{"owner": "muse", "next": "build the thing", "link": "board"}],
+              "notes": "the current bet"}
+    _text = _snap.build_snapshot(_facts)
+    assert "running build: aaa111" in _text and "checkout HEAD: bbb222" in _text
+    assert "checkout and serving differ" in _text
+    assert "does not cover the serving model" in _text
+    assert "the current bet" in _text
+    _facts["smoke"] = {"ts": "t", "label": "production", "model": "shitbot-brain-qwen4",
+                       "verdict": "pass", "state_block": True}
+    assert "coverage is partial" in _snap.build_snapshot(_facts)
+    print("snapshot OK")
+
     # smoke_verdict: the fallback smoke is strict -- every run of every core
     # fixture must land on its exact clean tag set, or the smoke fails.
     _spec2 = _ilu.spec_from_file_location("smoke_check", Path(__file__).with_name("smoke_check.py"))
