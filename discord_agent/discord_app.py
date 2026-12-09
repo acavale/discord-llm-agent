@@ -13,6 +13,7 @@ import random
 import re
 import time
 from collections import defaultdict
+from datetime import datetime
 
 import discord
 
@@ -39,7 +40,12 @@ from .router import plain_eligible
 from .scheduler import Scheduler
 from .supersede import delta_since, wired_decision
 from .tools import ToolContext
-from .validate import find_violations, validation_note
+from .validate import (
+    VALIDATOR_REVISION,
+    find_violations,
+    unclear_reason,
+    validation_note,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -690,7 +696,8 @@ class DiscordAgent(discord.Client):
             logger.info("ch%s suppressed a reply that parroted a human line verbatim", cid)
             return
         with rt.validation(timing):
-            _violations = self._violations_for(result.text, entries)
+            _violations = self._violations_for(result.text, entries,
+                                               turn_id=timing.id if timing is not None else None)
         for _v in _violations:
             logger.info("validate: ch%s kind=%s detail=%s", cid, _v.kind, _v.detail)
         if _violations and self.validation_enforced:
@@ -714,7 +721,8 @@ class DiscordAgent(discord.Client):
                 logger.info("validate-enforce: ch%s action=dropped reason=guard", cid)
                 return
             with rt.validation(timing):
-                _retry_violations = self._violations_for(result.text, entries)
+                _retry_violations = self._violations_for(result.text, entries,
+                                                         turn_id=timing.id if timing is not None else None)
             for _v in _retry_violations:
                 logger.info("validate: ch%s kind=%s detail=%s", cid, _v.kind, _v.detail)
             if _retry_violations:
@@ -837,7 +845,8 @@ class DiscordAgent(discord.Client):
                 if not first:  # brief human-like beat before a follow-up lands
                     await asyncio.sleep(min(1.5, 0.5 + len(clean) / 220))
                 with rt.validation(timing):
-                    _violations = self._violations_for(clean, self.transcripts.recent(cid, self.transcript_n))
+                    _violations = self._violations_for(clean, self.transcripts.recent(cid, self.transcript_n),
+                                                       turn_id=timing.id if timing is not None else None)
                 for _v in _violations:
                     logger.info("validate: ch%s kind=%s detail=%s", cid, _v.kind, _v.detail)
                 if _violations and self.validation_enforced:
@@ -922,13 +931,21 @@ class DiscordAgent(discord.Client):
             return ""
         return question_directive_block(last_human.content or "")
 
-    def _violations_for(self, text: str, entries) -> list:
+    def _violations_for(self, text: str, entries, turn_id=None) -> list:
         """Draft-validation violations in `text` against `entries`; never raises."""
         try:
             findings = find_violations(text, entries, extra_names=self.name_aliases)
             for finding in findings:
                 if finding.unclear:
-                    logger.info("validate-unclear: kind=%s", finding.kind)
+                    # Stage-3 triage fields: the counter (discord_agent.triage)
+                    # groups these lines by reason+revision over a rolling
+                    # 7 days of distinct turn ids. turn_id is the reply_timing
+                    # turn identity, so the lines join; "-" when a caller has
+                    # no timing (those lines parse but never count).
+                    logger.info("validate-unclear: kind=%s reason=%s turn=%s rev=%s ts=%s",
+                                finding.kind, unclear_reason(finding), turn_id or "-",
+                                VALIDATOR_REVISION,
+                                datetime.now().astimezone().isoformat(timespec="seconds"))
             return [finding for finding in findings if not finding.unclear]
         except Exception:
             return []

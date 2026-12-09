@@ -2146,6 +2146,192 @@ async def main() -> int:
     print("validator_single_entry_schedule OK")
     print("validator_claim_classification OK")
 
+    # stage-3 triage instrumentation (2026-12-09): unclear findings carry a
+    # stable reason, and the emitted line carries reason + logical turn id +
+    # validator revision + event time, so the triage rule (3+ distinct
+    # turns, same reason, rolling 7 days, one revision -> a review) can be
+    # counted offline. Reasons first, pinned at the validator boundary.
+    import datetime as _dt
+
+    from discord_agent import triage as _triage
+    from discord_agent.validate import VALIDATOR_REVISION as _VREV
+
+    _sched1 = [_CtlEntry("iris", "raid is Friday at 9pm")]
+    _prop = [v for v in _fv("how about monday instead?", _sched1) if v.unclear]
+    assert len(_prop) == 1 and _prop[0].kind == "time" and _prop[0].reason == "proposal", _prop
+    _nosubj = [v for v in _fv("that leaves you sunday?", _bravo) if v.unclear]
+    assert len(_nosubj) == 1 and _nosubj[0].reason == "no_subject", _nosubj
+    _meetq = [v for v in _fv("meet at 5pm?", _bare) if v.unclear]
+    assert len(_meetq) == 1 and _meetq[0].reason == "meet_question", _meetq
+    _unattr = [v for v in _fv('I call it "a ferry ballet".', _sched1) if v.unclear]
+    assert len(_unattr) == 1 and _unattr[0].kind == "quote" and _unattr[0].reason == "unattributed", _unattr
+    _indirect = [v for v in _fv("bravo already said it up there", _reference) if v.unclear]
+    assert len(_indirect) == 1 and _indirect[0].kind == "person" and _indirect[0].reason == "indirect_reference", _indirect
+    print("validator_unclear_reasons OK")
+
+    # The emitted line round-trips through the counter's parser with every
+    # field intact (this is the drift guard between logger and parser).
+    with TestCase().assertLogs("discord_agent.discord_app", level="INFO") as _cap:
+        assert c._violations_for("how about monday instead?", _sched1, turn_id="turnabc123") == []
+    _uline = [r for r in _cap.output if "validate-unclear:" in r][0]
+    _urec0 = _triage.parse_unclear(_uline)
+    assert _urec0["kind"] == "time" and _urec0["reason"] == "time:proposal", _urec0
+    assert _urec0["turn"] == "turnabc123" and _urec0["rev"] == _VREV, _urec0
+    assert _urec0["ts"].tzinfo is not None, _urec0
+    _fullline = ("2026-12-09 18:40:12,001 INFO discord_agent.discord_app: validate-unclear: "
+                 f"kind=time reason=time:proposal turn=abc123 rev={_VREV} ts=2026-12-09T18:40:12-05:00")
+    assert _triage.parse_unclear(_fullline)["turn"] == "abc123"
+    assert _triage.parse_unclear("2026-12-09 INFO something else entirely") is None
+    print("validator_unclear_log_fields OK")
+
+    # Counter semantics: distinct turns only, rolling 7 days, grouped by
+    # reason+revision, exactly one flag per burst, re-feeding is a no-op.
+    _base = _dt.datetime(2026, 12, 1, 12, 0, tzinfo=_dt.timezone.utc)
+
+    def _urec(turn, days, reason="time:proposal", rev=_VREV):
+        return {"kind": "time", "reason": reason, "turn": turn, "rev": rev,
+                "ts": _base + _dt.timedelta(days=days)}
+
+    assert _triage.review_flags([_urec("t1", 0), _urec("t2", 1), _urec("t1", 1), _urec("t2", 2)]) == []
+    _three = [_urec("t1", 0), _urec("t2", 1), _urec("t3", 2)]
+    _flags = _triage.review_flags(_three)
+    assert len(_flags) == 1 and _flags[0]["turns"] == ["t1", "t2", "t3"], _flags
+    assert _triage.review_flags(_three + _three) == _flags
+    assert _triage.review_flags([_urec("t1", 0), _urec("t2", 1), _urec("t3", 2, rev=_VREV + 1)]) == []
+    assert _triage.review_flags([_urec("t1", 0), _urec("t2", 1), _urec("t3", 2, reason="time:no_subject")]) == []
+    _spread = [_urec("t1", 0), _urec("t2", 4), _urec("t3", 8)]
+    assert _triage.review_flags(_spread) == []
+    _flags2 = _triage.review_flags(_spread + [_urec("t4", 9)])
+    assert len(_flags2) == 1 and _flags2[0]["turns"] == ["t2", "t3", "t4"], _flags2
+    assert _triage.review_flags([_urec("-", 0), _urec("-", 1), _urec("-", 2)]) == []
+    print("stage3_counter OK")
+
+    # The offline CLI over a synthetic log: one flag, noise ignored, a
+    # prefixed-but-fieldless line counted malformed rather than crashing.
+    import subprocess as _sp
+
+    _log_lines = ["2026-12-09 09:00:00,000 INFO discord_agent.agent: unrelated noise"]
+    for _i, _turn in enumerate(("ta", "tb", "tc")):
+        _log_lines.append(
+            f"2026-12-09 10:0{_i}:00,000 INFO discord_agent.discord_app: validate-unclear: "
+            f"kind=time reason=time:proposal turn={_turn} rev={_VREV} ts=2026-12-0{7 + _i}T10:00:00-05:00")
+    _log_lines.append("2026-12-09 11:00:00,000 INFO discord_agent.discord_app: validate-unclear: kind=time")
+    with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as _lf:
+        _lf.write("\n".join(_log_lines) + "\n")
+        _log_path = _lf.name
+    _cli = _sp.run([sys.executable, str(_REPO / "scripts" / "triage_check.py"), _log_path],
+                   capture_output=True, text=True)
+    assert _cli.returncode == 0, _cli.stderr
+    assert '"review_flags": 1' in _cli.stdout and '"malformed": 1' in _cli.stdout, _cli.stdout
+    print("stage3_counter_cli OK")
+
+    # Emission through the real reply path, generation stubbed. The unclear
+    # fixture (a Monday suggestion the validator cannot settle) still sends
+    # with enforcement ON, and its validate-unclear line carries the same
+    # turn id the turn's reply_timing record carries. The wrong-day control
+    # never takes the unclear path: shadow sends it, enforcement drops it
+    # after the regen repeats the claim.
+    import logging as _logging2
+
+    from discord_agent import reply_timing as _rt2
+    from discord_agent.context import Entry as _TriEntry
+
+    class _TriCtx:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *a):
+            return False
+
+    class _TriChannel:
+        def __init__(self, cid):
+            self.sent = []
+            self.id = cid
+            self.guild = None
+
+        def typing(self):
+            return _TriCtx()
+
+        async def send(self, text):
+            self.sent.append(text)
+
+    _tri_records = []
+
+    class _TriHandler(_logging2.Handler):
+        def emit(self, record):
+            _tri_records.append(record.getMessage())
+
+    _tri_handler = _TriHandler()
+    _app_log = _logging2.getLogger("discord_agent.discord_app")
+    _rt_log = _logging2.getLogger("discord_agent.reply_timing")
+    _app_log.addHandler(_tri_handler)
+    _rt_log.addHandler(_tri_handler)
+    _prev_app_level, _prev_rt_level = _app_log.level, _rt_log.level
+    _app_log.setLevel(_logging2.INFO)
+    _rt_log.setLevel(_logging2.INFO)
+    _orig_run_tri = agentmod.run
+    _saved_fake2 = c.__dict__.pop("_respond", None)  # the debounce section's fake; this block needs the real one
+    _saved_enforced = c.validation_enforced
+    _saved_chain2 = c.chain_enabled
+    _saved_reflect2, _saved_style2 = c._maybe_reflect, c.style_samples
+    c.chain_enabled = False
+    c._maybe_reflect = lambda cid: None
+    c.style_samples = 0
+    c.validation_enforced = True
+    _tri_entry = _TriEntry(user="iris", content="raid is Friday at 9pm, bring your own potions and be on time")
+    try:
+        async def _run_suggest(*a, **k):
+            return agentmod.AgentResult(text="how about monday instead?")
+
+        agentmod.run = _run_suggest
+        c.transcripts.add("777101", _tri_entry)
+        _ch1 = _TriChannel(777101)
+        _timing1 = _rt2.ReplyTiming()
+        await c._respond(_ch1, "777101", allow_silence=False, timing=_timing1)
+        _timing1.emit()
+        assert _ch1.sent == ["how about monday instead?"], _ch1.sent
+        _unclear_lines = [m for m in _tri_records if "validate-unclear:" in m]
+        assert len(_unclear_lines) == 1, _unclear_lines
+        _rec1 = _triage.parse_unclear(_unclear_lines[0])
+        assert _rec1["turn"] == _timing1.id and _rec1["reason"] == "time:proposal" and _rec1["rev"] == _VREV, _rec1
+        _timing_lines = [m for m in _tri_records if m.startswith("reply_timing ")]
+        assert len(_timing_lines) == 1 and f'"turn":"{_timing1.id}"' in _timing_lines[0], _timing_lines
+        print("stage3_emission_unclear_sends OK")
+
+        _tri_records.clear()
+
+        async def _run_wrongday(*a, **k):
+            return agentmod.AgentResult(text="raid is Monday at 9pm")
+
+        agentmod.run = _run_wrongday
+        c.transcripts.add("777102", _tri_entry)
+        _ch2 = _TriChannel(777102)
+        await c._respond(_ch2, "777102", allow_silence=False, timing=_rt2.ReplyTiming())
+        assert _ch2.sent == [], _ch2.sent
+        assert not [m for m in _tri_records if "validate-unclear:" in m], _tri_records
+        assert [m for m in _tri_records if m.startswith("validate:")], _tri_records
+        print("stage3_emission_control_enforced OK")
+
+        _tri_records.clear()
+        c.validation_enforced = False
+        c.transcripts.add("777103", _tri_entry)
+        _ch3 = _TriChannel(777103)
+        await c._respond(_ch3, "777103", allow_silence=False, timing=_rt2.ReplyTiming())
+        assert _ch3.sent == ["raid is Monday at 9pm"], _ch3.sent
+        assert not [m for m in _tri_records if "validate-unclear:" in m], _tri_records
+        print("stage3_emission_control_shadow OK")
+    finally:
+        agentmod.run = _orig_run_tri
+        if _saved_fake2 is not None:
+            c._respond = _saved_fake2
+        c.validation_enforced = _saved_enforced
+        c.chain_enabled = _saved_chain2
+        c._maybe_reflect, c.style_samples = _saved_reflect2, _saved_style2
+        _app_log.removeHandler(_tri_handler)
+        _rt_log.removeHandler(_tri_handler)
+        _app_log.setLevel(_prev_app_level)
+        _rt_log.setLevel(_prev_rt_level)
+
     # supersession (queue gate contract, fixtures before the gate, agreed
     # 2026-12-06/07): the delta batch is judged together, per event. A clear
     # correction = the batch states a complete alternative schedule (one day,

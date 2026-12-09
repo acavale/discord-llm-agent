@@ -23,12 +23,25 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+# Bump on ANY behavior change to find_violations. The stage-3 triage rule
+# groups unclear hits within one revision, so a rules change that quietly
+# redefined a reason must not inherit the old revision's counts.
+VALIDATOR_REVISION = 1
+
 
 @dataclass(frozen=True)
 class Violation:
     kind: str
     detail: str
     unclear: bool = False
+    # Stable subreason for unclear findings (e.g. "proposal"); the triage
+    # counter groups on unclear_reason(), so these strings are a contract.
+    reason: str = ""
+
+
+def unclear_reason(v: Violation) -> str:
+    """The grouping key for an unclear finding: kind plus its subreason."""
+    return f"{v.kind}:{v.reason}" if v.reason else v.kind
 
 
 _WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -167,7 +180,8 @@ def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
             continue
         if m.group(2).lower() == "said" and re.fullmatch(
                 r"\s+(?:it|that)\s+(?:up there|above|earlier)[.!?\s]*", draft[m.end():], re.I):
-            out.append(Violation("person", f"{name} said", unclear=True))
+            out.append(Violation("person", f"{name} said", unclear=True,
+                                 reason="indirect_reference"))
             continue
         seen_people.add(name)
         out.append(Violation("person", f"{name} {m.group(2).lower()}"))
@@ -211,7 +225,15 @@ def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
                 bool(meeting_time) and draft[match.end():].strip().endswith("?"))
             key = (value.lower(), unclear)
             if key not in seen:
-                out.append(Violation("time", value, unclear))
+                sub = ""
+                if unclear:
+                    if proposal:
+                        sub = "proposal"
+                    elif meeting_time:
+                        sub = "meet_question"
+                    else:
+                        sub = "no_subject"
+                out.append(Violation("time", value, unclear, reason=sub))
                 seen.add(key)
 
     entry_texts = [" ".join(_norm_words(e.content or "")) for e in entries]
@@ -235,6 +257,8 @@ def find_violations(text: str, entries, extra_names=()) -> list[Violation]:
                 out.append(Violation("quote", f"{probe} (attributed to {attributed})"))
             continue
         if not any(f" {full} " in f" {entry_text} " for entry_text in entry_texts):
-            out.append(Violation("quote", probe, unclear=attributed is None or attributed in _NON_NAME))
+            q_unclear = attributed is None or attributed in _NON_NAME
+            out.append(Violation("quote", probe, unclear=q_unclear,
+                                 reason="unattributed" if q_unclear else ""))
 
     return out
