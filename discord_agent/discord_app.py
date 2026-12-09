@@ -37,6 +37,7 @@ from .memory import MemberMemory, Quirks
 from .messages import Messages
 from .router import plain_eligible
 from .scheduler import Scheduler
+from .supersede import delta_since, wired_decision
 from .tools import ToolContext
 from .validate import find_violations, validation_note
 
@@ -294,6 +295,7 @@ class DiscordAgent(discord.Client):
         self.chain_enabled = bool(cfg.get("context", "send_chain", default=False))  # step 3 switches paths to it
         self.state_block_enabled = bool(cfg.get("grounding", "state_block", default=False))
         self.validation_enforced = bool(cfg.get("grounding", "enforce_validation", default=False))
+        self.supersession_enforced = bool(cfg.get("grounding", "supersession_enforce", default=False))
         self.chain_max = max(int(cfg.get("context", "send_chain_max", default=3)), 1)  # hard cap per send-chain
         # Post-chain reflection: after a real conversation, sometimes learn durable member facts from it.
         self.reflect_enabled = bool(cfg.get("context", "reflect_after_chat", default=True))
@@ -601,6 +603,13 @@ class DiscordAgent(discord.Client):
     # ---------- the shared response path ----------
     async def _respond(self, channel, cid: str, allow_silence: bool, consume_budget: bool = False, *, timing=None) -> None:
         entries = self.transcripts.recent(cid, self.transcript_n)
+        # Supersession window (pinned 2026-12-09): the generation-start point is the
+        # newest entry in this snapshot; anything human arriving after its seq, while
+        # generation runs, is the delta. The ask (last human entry) is recorded
+        # separately from the window start even though they usually coincide.
+        _start_seq = entries[-1].seq if entries else 0
+        _window_start_id = entries[-1].msg_id if entries else None
+        _ask_id = next((e.msg_id for e in reversed(entries) if not e.is_bot), None)
         # Receipt time for the user-perceived latency metric: the trigger entry's ts is when
         # the message landed. It stays a local, passed only to this turn's own send (below),
         # so a turn that stays quiet leaves nothing behind for a later send to pick up.
@@ -713,6 +722,47 @@ class DiscordAgent(discord.Client):
                 logger.info("validate-enforce: ch%s action=dropped kinds=%s",
                             cid, ",".join(sorted({v.kind for v in _retry_violations})))
                 return
+        # Supersession (wired 2026-12-09, shadow first): judge the messages that
+        # arrived during generation as a batch against the final draft. Shadow
+        # mode logs the decision and sends as today; enforcement (config flag,
+        # ships off) regenerates ONCE on a clear correction. Evaluated once,
+        # here, before any send: a multipart reply that has started is never
+        # regenerated, and a regenerated draft is not re-evaluated.
+        _delta = delta_since(self.transcripts.recent(cid), _start_seq)
+        if _delta:
+            from types import SimpleNamespace as _NS
+            _dobjs = [_NS(id=e.msg_id if e.msg_id is not None else e.seq,
+                          user=e.user, content=e.content) for e in _delta]
+            _dec = wired_decision(result.text or "", _dobjs)
+            _label = _dec.action
+            if _dec.action == "regenerate" and not self.supersession_enforced:
+                _label = "would_regenerate"
+            logger.info("supersede: ch%s turn=%s ask=%s window_start=%s delta=%s "
+                        "decision=%s reason=%s correcting=%s subject=%s",
+                        cid, timing.id if timing is not None else "-",
+                        _ask_id, _window_start_id,
+                        ",".join(str(d.id) for d in _dobjs), _label,
+                        _dec.reason or "-", ",".join(str(i) for i in _dec.correcting_ids) or "-",
+                        _dec.subject or "-")
+            if _label == "regenerate":
+                _fresh_msgs = build_user_messages(self.transcripts.recent(cid, self.transcript_n))
+                async with channel.typing():
+                    _regen = await rt.generate(timing, "supersede_retry", agentmod.run(
+                        self.llm, system + (
+                            "\n\nNote: newer messages arrived while you were writing that "
+                            "correct the schedule. Write the reply again using the corrected "
+                            "schedule from the latest messages."
+                        ), _fresh_msgs, self.enabled_tools, ctx,
+                        allow_silence=allow_silence, max_rounds=self.max_rounds,
+                        kind="supersede"
+                    ))
+                turn_tools |= set(_regen.tools or ())
+                if (_regen.text and not self._violates_ban(_regen.text)
+                        and not self._too_repetitive(cid, _regen.text)
+                        and not self._echoes_human(cid, _regen.text)):
+                    result = _regen
+                else:
+                    logger.info("supersede: ch%s regen unusable; sending original draft", cid)
         _on_first_send = None
         if receipt_ts is not None:
             _bucket = "search" if "web_search" in turn_tools else "no_search"

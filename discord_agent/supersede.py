@@ -16,8 +16,8 @@ Schedule claims use the validator's strict clause shape (single-word
 subject, event verb, weekday/clock), precision over recall: prose that does
 not match the shape states no claim here.
 
-This module has no callers yet. The fixtures in the selftest pin the
-contract; the queue/worker gate wires it into the send path later.
+The send path calls wired_decision (below) at the final-draft point;
+supersession_decision itself is unchanged since the fixtures were pinned.
 """
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ class Decision:
     action: str  # "send" or "regenerate"
     correcting_ids: tuple = ()
     subject: str | None = None
+    reason: str = ""  # wired layer only: "correction" or "elaboration"
 
 
 def _claims(text: str) -> dict[str, tuple[frozenset, frozenset]]:
@@ -90,3 +91,34 @@ def supersession_decision(draft: str, delta, already_regenerated: bool = False) 
         if complete and differs:
             return Decision("regenerate", tuple(contributors[subject]), subject)
     return Decision("send")
+
+
+def delta_since(entries, start_seq: int):
+    """The wiring window (pinned 2026-12-09): entries after the
+    generation-start seq, humans only, in the order given (arrival order).
+    Pure; the caller supplies one channel's transcript buffer, which is
+    what makes the window channel-scoped."""
+    return [e for e in entries or [] if e.seq > start_seq and not e.is_bot]
+
+
+def wired_decision(draft: str, delta, already_regenerated: bool = False) -> Decision:
+    """supersession_decision plus the wiring layer's elaboration guard
+    (agreed 2026-12-08): a batch that only ADDS a dimension the draft does
+    not claim, while agreeing on every dimension the draft does claim,
+    elaborates the premise instead of correcting it -> send. A batch that
+    contradicts a claimed dimension with a complete alternative still
+    regenerates, with reason "correction"."""
+    dec = supersession_decision(draft, delta, already_regenerated)
+    if dec.action != "regenerate" or dec.subject is None:
+        return dec
+    d_days, d_clocks = _claims(draft).get(dec.subject, (frozenset(), frozenset()))
+    batch: dict[str, tuple[set, set]] = {}
+    for entry in delta or []:
+        for subject, (days, clocks) in _claims(entry.content).items():
+            old_days, old_clocks = batch.get(subject, (set(), set()))
+            batch[subject] = (old_days | days, old_clocks | clocks)
+    b_days, b_clocks = batch.get(dec.subject, (set(), set()))
+    contradicts = (d_days and b_days != d_days) or (d_clocks and b_clocks != d_clocks)
+    if not contradicts:
+        return Decision("send", (), dec.subject, "elaboration")
+    return Decision("regenerate", dec.correcting_ids, dec.subject, "correction")

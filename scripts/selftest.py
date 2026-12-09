@@ -2192,6 +2192,35 @@ async def main() -> int:
                already_regenerated=True).action == "send"
     print("supersession OK")
 
+    # supersession wiring (2026-12-09): the window and the elaboration guard.
+    # Window: entries after the generation-start seq, humans only, arrival
+    # order preserved; the start entry itself is excluded.
+    from discord_agent.supersede import delta_since as _ds
+    from discord_agent.supersede import wired_decision as _wd
+    _E = _nt("_E", ["seq", "is_bot"])
+    _buf = [_E(1, False), _E(2, False), _E(3, False), _E(4, True), _E(5, False)]
+    assert [e.seq for e in _ds(_buf, 2)] == [3, 5]
+    assert _ds(_buf, 5) == [] and _ds([], 0) == []
+    # Elaboration: the draft claims the day only; the batch adds the clock and
+    # agrees on the day -> NOT a correction, no regeneration.
+    _elab = _wd("raid is Friday", [_Delta("w1", "iris", "raid is Friday at 9pm")])
+    assert _elab.action == "send" and _elab.reason == "elaboration", _elab
+    # A claimed dimension contradicted by a complete alternative still
+    # regenerates, on the day and on the clock alike.
+    _corr = _wd("raid is Friday at 9pm", [_Delta("w2", "iris", "raid is Saturday at 9pm")])
+    assert _corr.action == "regenerate" and _corr.reason == "correction" \
+        and _corr.correcting_ids == ("w2",), _corr
+    _corr2 = _wd("raid is Friday at 9pm", [_Delta("w3", "iris", "raid is Friday at 8pm")])
+    assert _corr2.action == "regenerate" and _corr2.reason == "correction", _corr2
+    # A delta about a different event is not a correction of this draft.
+    assert _wd("raid is Friday at 9pm",
+               [_Delta("w4", "iris", "practice is Saturday at 8pm")]).action == "send"
+    # The spent regeneration sends even through the wired layer.
+    assert _wd("raid is Friday at 9pm",
+               [_Delta("w5", "iris", "raid is Sunday at 8pm")],
+               already_regenerated=True).action == "send"
+    print("supersession wiring OK")
+
     # lane_router (plain-lane shadow, agreed with the Dot 2026-12-06): the router
     # never acts, it only logs. Eligible = greetings/reactions/self-contained
     # banter, and follow-ups whose reply target fully contains what they react to.
