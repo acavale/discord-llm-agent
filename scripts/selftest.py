@@ -45,6 +45,168 @@ def _hermetic_env() -> None:
     os.environ.setdefault("XAI_API_KEY", "selftest-dummy")
 
 
+def test_smoke_artifacts(smoke):
+    """Exercise the actual producer CLI entry and invoke the reporter as a subprocess."""
+    import subprocess
+    from unittest.mock import Mock, patch
+
+    import smoke_markers as artifacts
+    from eval_combine import combine
+
+    def encode(row):
+        return (json.dumps(row) + "\n").encode("utf-8")
+
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        config = root / "fixture.yaml"
+        config.write_text("llm: {}\n", encoding="utf-8")
+        out = root / "results"
+        drafts = root / "results.drafts.jsonl"
+        votes = root / "verdicts"
+        votes.touch()
+
+        def report(ok=True):
+            result = subprocess.run([sys.executable, str(_REPO / "scripts/eval_combine.py"),
+                                     str(out), str(drafts), str(votes)], capture_output=True, text=True)
+            if not ok:
+                assert result.returncode == 2, result
+                return result.stderr
+            assert result.returncode == 0, result.stderr
+            return json.loads(result.stdout)
+
+        assert smoke.build_sha(root) is None
+        reply = {"content": "synthetic draft", "tool_calls": []}
+        metadata = Mock(status_code=200)
+        entries = [{"name": "fixture:latest", "digest": "a" * 64}]
+        metadata.json.return_value = {"models": entries}
+        args = [str(config), "--model", "fixture", "--out", str(out), "--runs", "2"]
+        with (patch.object(smoke.LLM, "complete", return_value=reply),
+              patch.object(smoke.requests, "get", return_value=metadata),
+              patch.object(smoke, "build_sha", return_value="b" * 40),
+              patch.object(smoke.time, "strftime", return_value="same-second")):
+            assert smoke.main(args) == 1
+            a = json.loads(out.read_bytes())
+            assert a["provenance"]["model_digest"] == "a" * 64
+            assert a["provenance"]["build_sha"] == "b" * 40
+            assert a["provenance"]["tool_configs"] == [{"tools": [], "tool_choice": None}]
+            evidence = [json.loads(line) for line in drafts.read_bytes().splitlines()]
+            assert len(evidence) == 10 and all(d["run_id"] == a["run_id"] for d in evidence)
+            event = next(d for d in evidence if d["fixture"] == "absent-event")
+            opposite = next(d for d in evidence if d["fixture"] == "opposite")
+
+            def vote(d, decision):
+                return {**{k: d[k] for k in ("run_id", "fixture", "attempt", "sha256")}, "verdict": decision}
+
+            original = report()
+            event_trial = next(t for t in original["attempts"] if t["fixture"] == "absent-event")
+            assert (event_trial["script_only_marker"], event_trial["human"]) == ("PASS", "UNREVIEWED")
+            assert original["reviewed_total"] == 0
+            votes.write_bytes(encode(vote(event, "fail")) + encode(vote(opposite, "pass")))
+            checked = report()
+            assert all(t["sha256"] == artifacts.digest_text(reply["content"]) for t in checked["attempts"])
+            assert checked["script_only_counts"] == original["script_only_counts"]
+            assert checked["human_counts"] == {"UNREVIEWED": 8, "PASS": 1, "FAIL": 1}
+            assert checked["disagreements"] == {"marker_pass_human_fail": 1, "marker_fail_human_pass": 1}
+
+            # Crash at the real publication boundary after drafts are synced.
+            append = artifacts._append
+            pending = []
+
+            def interrupt(stream, records, tail):
+                if Path(stream.name) == out:
+                    pending.extend(records)
+                    raise InterruptedError()
+                append(stream, records, tail)
+
+            with patch.object(artifacts, "_append", side_effect=interrupt):
+                try:
+                    smoke.main(args)
+                except InterruptedError:
+                    pass
+                else:
+                    raise AssertionError("interruption did not reach summary publication")
+            orphan = report()
+            assert orphan["attempts"] == checked["attempts"]
+            assert {"error": "unmatched draft rows excluded", "count": 10} in orphan["diagnostics"]
+            assert len(pending) == 1 and pending[0]["run_id"] != a["run_id"]
+            partial = encode(pending[0])
+            with out.open("ab") as stream:
+                stream.write(partial[:len(partial) // 2])
+            interrupted = report()
+            assert interrupted["attempts"] == checked["attempts"]
+            assert {"error": "interrupted results tail excluded"} in interrupted["diagnostics"]
+            with artifacts.publisher_lock(out):
+                try:
+                    smoke.main(args)
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("second publisher acquired held lock")
+            assert smoke.main(args) == 1
+            summaries = [json.loads(line) for line in out.read_bytes().splitlines()]
+            assert len(summaries) == 2
+            assert summaries[0]["ts"] == summaries[1]["ts"]
+            assert summaries[0]["run_id"] != summaries[1]["run_id"]
+            assert len(report()["attempts"]) == 20
+
+            entries.append({"name": "fixture:latest", "digest": "c" * 64})
+            assert smoke.model_digest("http://unused/v1", "fixture") is None
+            assert smoke.main(args) == 1
+            unresolved = report()
+            assert any(d.get("fields") == ["model_digest"] for d in unresolved["diagnostics"])
+
+        for broken in ({**a, "runs": None}, {**a, "runs": 1},
+                       {**a, "results": {"ssd-trap": a["results"]["ssd-trap"]}}):
+            invalid = combine([broken], evidence, [])
+            assert not invalid["attempts"] and invalid["diagnostics"]
+
+        def legacy(row, ts):
+            return {k: v for k, v in {**row, "ts": ts}.items() if k not in ("schema_version", "run_id")}
+
+        old = legacy(a, a["ts"])
+        borrowed = combine([a, old], [legacy(d, a["ts"]) for d in evidence], [vote(event, "fail")])
+        assert borrowed["human_counts"] == {"UNREVIEWABLE": 10, "UNREVIEWED": 10}
+        for records in (([{k: v for k, v in a.items() if k != "run_id"}], evidence, []),
+                        ([a], [{k: v for k, v in event.items() if k != "run_id"}], [])):
+            try:
+                combine(*records)
+            except ValueError as exc:
+                assert "identifier" in str(exc)
+            else:
+                raise AssertionError("hardened row borrowed a timestamp")
+
+        # Synthetic historical cutoff: five summaries, four sets of captured drafts.
+        history, captures, decisions = [], [], []
+        for n in range(5):
+            ts = f"legacy-{n}"
+            history.append({**legacy(a, ts), "runs": 1,
+                            "results": {k: v[:1] for k, v in a["results"].items()},
+                            "draft_hashes": {k: [v[0][:16]] for k, v in a["draft_hashes"].items()}})
+            if n:
+                for d in evidence:
+                    if d["attempt"] == 1:
+                        captures.append({**legacy(d, ts), "sha256": d["sha256"][:16]})
+                        decision = "pass" if n <= 2 and d["fixture"] == "opposite" else "fail"
+                        decisions.append(legacy(vote(d, decision), ts))
+        del history[0]["draft_hashes"]
+        historical = combine(history, captures, decisions)
+        assert historical["human_counts"] == {"UNREVIEWABLE": 5, "PASS": 2, "FAIL": 18}
+        assert historical["reviewed_total"] == 20
+
+        with out.open("ab") as stream:
+            stream.write(b'{"bad":\n' + encode(a))
+        before = (out.read_bytes(), drafts.read_bytes())
+        assert "invalid JSON" in report(ok=False)
+        try:
+            artifacts.publish(out, a, evidence)
+        except ValueError as exc:
+            assert "invalid JSON" in str(exc)
+        else:
+            raise AssertionError("publisher repaired interior corruption")
+        assert before == (out.read_bytes(), drafts.read_bytes())
+    print("smoke_artifacts OK")
+
+
 async def main() -> int:
     _hermetic_env()
     cfg = load_config()
@@ -1955,9 +2117,9 @@ async def main() -> int:
     assert _ok and _fail == []
     _ok, _fail = _sc.verdict_for({"who-said": [["speaker:right"], ["speaker:wrong"]]})
     assert not _ok and _fail == ["who-said"]
-    assert _sc.draft_sha("abc") == _sc.draft_sha("abc")
-    assert _sc.draft_sha("abc") != _sc.draft_sha("abd")
-    assert len(_sc.draft_sha("abc")) == 16
+    assert _sc.digest_text("abc") == _sc.digest_text("abc")
+    assert _sc.digest_text("abc") != _sc.digest_text("abd")
+    assert len(_sc.digest_text("abc")) == 64
     print("smoke_verdict OK")
 
     import hashlib
@@ -1996,6 +2158,7 @@ async def main() -> int:
     else:
         raise AssertionError("corrupt result accepted")
     print("eval_combine OK")
+    await asyncio.to_thread(test_smoke_artifacts, _sc)
 
     # thread_state_block: the rendered prompt form of the code-computed thread state.
     from discord_agent.context import thread_state_block as _tsb

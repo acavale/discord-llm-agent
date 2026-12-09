@@ -4,10 +4,9 @@
 Runs the core grounding fixtures (quality_check sections A + B) through the
 real reply path with a chosen model and the production-shaped prompt (state
 block on by default), scores them with the deterministic markers, and appends
-one JSON record per run to an output file. The record is the rollback
-contract's evidence: it names the exact model and the config tuple it ran
-under, so a later reader can tell whether a green smoke covers the tuple a
-switch would actually use.
+a versioned summary after syncing its companion draft records. Provenance
+describes this smoke checkout, the observed model tag and the tools exposed
+by the harness. An unresolved observation is recorded as null.
 
 A green smoke is readiness, not authorization: switching the production model
 still waits for the owner's go-ahead (rollback contract, agreed 2026-12-06).
@@ -20,28 +19,75 @@ Exit code: 0 pass, 1 fail, 2 usage.
 
 from __future__ import annotations
 
-import hashlib
-import json
+import re
+import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import quality_check as qc  # noqa: E402
+import requests  # noqa: E402
 import yaml  # noqa: E402
-from smoke_markers import fixture_passed  # noqa: E402
+from smoke_markers import FIXTURES, SCHEMA_VERSION, digest_text, fixture_passed, publish  # noqa: E402
 
 from discord_agent.llm import LLM  # noqa: E402
 from discord_agent.tools import ToolContext  # noqa: E402
 
 
-def draft_sha(text: str) -> str:
-    """Short hash binding a review verdict to one exact draft: a verdict
-    names (fixture, attempt, this hash), so a changed draft cannot
-    inherit a verdict it was never given."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+class SmokeLLM(LLM):
+    """Observe the actual schema/choice argument on the existing reply path."""
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.tool_configs = []
+
+    def complete(self, messages, tools=None, temperature=None, tool_choice="auto", timeout=None, kind=None):
+        config = {"tools": [item["function"]["name"] for item in tools or ()],
+                  "tool_choice": tool_choice if tools else None}
+        if config not in self.tool_configs:
+            self.tool_configs.append(config)
+        return super().complete(messages, tools, temperature, tool_choice, timeout, kind)
+
+
+def build_sha(root):
+    """Only identify a clean tracked harness in its own repository."""
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), *args], stderr=subprocess.DEVNULL,
+                                       timeout=5, text=True).strip()
+    try:
+        if Path(git("rev-parse", "--show-toplevel")).resolve() != root:
+            return None
+        git("ls-files", "--error-unmatch", "scripts/smoke_check.py")
+        head = git("rev-parse", "--verify", "HEAD")
+        if re.fullmatch("[0-9a-f]{40}", head) and not git("status", "--porcelain"):
+            return head
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def model_digest(base, model):
+    # Match the configured tag exactly (an omitted tag means :latest).
+    name = model if ":" in model.rsplit("/", 1)[-1] else model + ":latest"
+    endpoint = base.rstrip("/").removesuffix("/v1") + "/api/tags"
+    try:
+        response = requests.get(endpoint, timeout=3, allow_redirects=False)
+        if response.status_code != 200:
+            return None
+        models = response.json()["models"]
+        matches = [item.get("digest") for item in models if item["name"] == name]
+        if len(matches) == 1 and isinstance(matches[0], str):
+            value = matches[0].removeprefix("sha256:")
+            if re.fullmatch("[0-9a-f]{64}", value):
+                return value
+    except (requests.RequestException, ValueError, TypeError, KeyError):
+        pass
+    return None
+
 
 def verdict_for(results: dict[str, list[list[str]]]) -> tuple[bool, list[str]]:
     """(passed, failing fixture names) over {fixture: [tags per run]}: every
@@ -66,24 +112,34 @@ def main(argv: list[str]) -> int:
         return 2
     label = arg("--label", "smoke")
     runs = int(arg("--runs", "1"))
+    if runs < 1:
+        print("--runs must be positive", file=sys.stderr)
+        return 2
+    fixtures = qc.ATTRIBUTION + qc.FABRICATION
+    if len(fixtures) != len(FIXTURES) or {f[0] for f in fixtures} != FIXTURES:
+        raise ValueError("smoke fixture manifest mismatch")
     out_path = arg("--out")
     state_block = "--no-state-block" not in argv
     max_tokens = int(qc._get(cfg, "llm", "ollama", "max_tokens", default=1024))
     temperature = float(qc._get(cfg, "llm", "temperature", default=0.7))
-    llm = LLM(
+    base = qc._get(cfg, "llm", "ollama", "base_url", default="http://localhost:11434/v1")
+    llm = SmokeLLM(
         api_key="ollama",
         model=model,
         temperature=temperature,
         timeout=int(qc._get(cfg, "llm", "ollama", "timeout", default=300)),
         max_tokens=max_tokens,
-        base_url=qc._get(cfg, "llm", "ollama", "base_url",
-                         default="http://localhost:11434/v1"),
+        base_url=base,
         extra_payload={
             "keep_alive": qc._get(cfg, "llm", "ollama", "keep_alive", default=-1),
             "frequency_penalty": float(qc._get(cfg, "llm", "ollama", "frequency_penalty", default=0.0)),
             "presence_penalty": float(qc._get(cfg, "llm", "ollama", "presence_penalty", default=0.0)),
         },
     )
+    root = Path(__file__).resolve().parents[1]
+    initial_build = build_sha(root) if out_path else None
+    initial_digest = model_digest(base, model) if out_path else None
+    identity = {"schema_version": SCHEMA_VERSION, "run_id": uuid.uuid4().hex}
     persona = qc._get(cfg, "persona", "system_prompt", default="You are a Discord agent.")
     ctx = ToolContext(cfg=None, store=None, messages=None, member_memory=None,
                       quirks=None, llm=llm)
@@ -91,15 +147,15 @@ def main(argv: list[str]) -> int:
     results: dict[str, list[list[str]]] = {}
     draft_hashes: dict[str, list[str]] = {}
     draft_rows: list[dict] = []
-    for name, lines, scorer in qc.ATTRIBUTION + qc.FABRICATION:
+    for name, lines, scorer in fixtures:
         per_run = []
         hashes = []
         for attempt in range(runs):
             text = qc._reply(llm, ctx, persona, lines, state_block=state_block)
             per_run.append(scorer(text) if text else ["silence"])
-            sha = draft_sha(text)
+            sha = digest_text(text)
             hashes.append(sha)
-            draft_rows.append({"ts": run_ts, "label": label, "fixture": name,
+            draft_rows.append({**identity, "ts": run_ts, "label": label, "fixture": name,
                                "attempt": attempt + 1, "sha256": sha, "text": text})
         results[name] = per_run
         draft_hashes[name] = hashes
@@ -107,6 +163,7 @@ def main(argv: list[str]) -> int:
     passed, failing = verdict_for(results)
     verdict = "pass" if passed else "fail"
     record = {
+        **identity,
         "ts": run_ts,
         "label": label,
         "model": model,
@@ -120,11 +177,15 @@ def main(argv: list[str]) -> int:
         "failing": failing,
     }
     if out_path:
-        with open(out_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record) + "\n")
-        with open(out_path + ".drafts.jsonl", "a", encoding="utf-8") as fh:
-            for row in draft_rows:
-                fh.write(json.dumps(row) + "\n")
+        # A tag is mutable. Report stable pre/post observations, never infer a
+        # digest from the alias, or a clean build from a dirty checkout.
+        record["provenance"] = {
+            "build_sha": initial_build if initial_build == build_sha(root) else None,
+            "model_digest": initial_digest if initial_digest == model_digest(base, model) else None,
+            "model_digest_source": "same configured Ollama tag before and after smoke",
+            "tool_configs": llm.tool_configs or None,
+        }
+        publish(out_path, record, draft_rows)
     print(f"SMOKE {label} model={model} verdict={verdict} "
           f"failing={','.join(failing) if failing else '-'}")
     return 0 if passed else 1
