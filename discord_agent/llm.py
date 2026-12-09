@@ -16,6 +16,8 @@ from typing import Any
 
 import requests
 
+from . import reply_timing as rt
+
 logger = logging.getLogger(__name__)
 
 # Per-turn call labeling for the timing log. agent.run opens a turn; every complete() inside it
@@ -167,6 +169,9 @@ class LLM:
         if self.max_tokens:
             payload["max_tokens"] = self.max_tokens
 
+        span = rt.start_span("provider")
+        outcome = "failed"
+        join = rt.provider_join()
         started = time.monotonic()
         try:
             resp = requests.post(
@@ -208,12 +213,17 @@ class LLM:
                 time.monotonic() - started,
                 usage.get("prompt_tokens", "?"),
                 usage.get("completion_tokens", "?"),
-                extra,
+                extra + join,
             )
+            outcome = "ok"
         except Exception as exc:  # noqa: BLE001 - surface as empty, caller decides
-            logger.error("xAI request failed after %.1fs: %s (turn=%s kind=%s n=%d)",
-                         time.monotonic() - started, exc, turn, label, n)
+            outcome = "timeout" if isinstance(exc, (TimeoutError, requests.Timeout)) else "failed"
+            logger.error("xAI request failed after %.1fs: %s (turn=%s kind=%s n=%d)%s",
+                         time.monotonic() - started, exc, turn, label, n, join)
             return {"content": "", "tool_calls": []}
+        finally:
+            if span is not None:
+                span.close(outcome)
 
         tool_calls = []
         for tc in message.get("tool_calls") or []:

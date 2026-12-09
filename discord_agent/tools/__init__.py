@@ -11,6 +11,8 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
+from .. import reply_timing as rt
+
 logger = logging.getLogger(__name__)
 
 
@@ -93,14 +95,24 @@ def schemas(enabled: set[str]) -> list[dict]:
 
 async def dispatch(name: str, args: dict, ctx: ToolContext) -> str:
     spec = REGISTRY.get(name)
+    # Only registry-owned names are safe labels. An unknown name is model output.
+    span = rt.start_span("tool", tool_name=name if spec else None)
     if not spec:
+        if span is not None:
+            span.close("unavailable")
         return f"(unknown tool: {name})"
+    outcome = "cancelled"
     started = time.monotonic()
     try:
         result = await spec.handler(args or {}, ctx)
-    except Exception:  # noqa: BLE001
+        outcome = "returned"
+    except Exception as exc:  # noqa: BLE001
+        outcome = rt.exception_outcome(exc)
         logger.exception("tool %s failed", name)
         return f"(tool {name} failed)"
+    finally:
+        if span is not None:
+            span.close(outcome)
     # Duration on every dispatch: when a run parks, the last tool line in the log names
     # the tool it parked inside (a missing "done" after a long gap), instead of the log
     # going silent between two llm call lines.

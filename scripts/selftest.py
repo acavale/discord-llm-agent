@@ -207,6 +207,157 @@ def test_smoke_artifacts(smoke):
     print("smoke_artifacts OK")
 
 
+async def test_reply_timing(client, channel_type, failing_channel):
+    """Use the entry point's actual stderr handler and formatter, then parse its bytes."""
+    import io
+    import logging
+    import time
+    from contextlib import ExitStack, redirect_stderr, redirect_stdout
+    from unittest.mock import AsyncMock, Mock, patch
+
+    import requests
+
+    from discord_agent import __main__ as app_entry
+    from discord_agent import reply_timing as rt
+    from discord_agent import tools
+    from discord_agent.context import Entry
+
+    def response(content, tool_calls=None):
+        message = {"content": content, "tool_calls": tool_calls or []}
+        fake = Mock()
+        fake.json.return_value = {"choices": [{"message": message, "finish_reason": "stop"}]}
+        return fake
+
+    with tempfile.TemporaryDirectory() as temp, ExitStack() as setup:
+        path = Path(temp) / "fixture.log"
+        stream = setup.enter_context(path.open("w", encoding="utf-8"))
+        setup.enter_context(redirect_stderr(stream))
+        setup.enter_context(patch.object(logging.root, "handlers", []))
+        setup.enter_context(patch.object(logging.root, "level", logging.WARNING))
+        setup.enter_context(patch.object(sys, "argv", ["discord_agent", "--check"]))
+        with redirect_stdout(io.StringIO()) as status:
+            assert app_entry.main() == 0
+        assert "discord_agent config OK" in status.getvalue()
+        # Fix only the display timestamp. All operation clocks remain monotonic.
+        factory = logging.getLogRecordFactory()
+
+        def same_second(*args, **kwargs):
+            record = factory(*args, **kwargs)
+            record.created, record.msecs = 1_700_000_000.25, 250
+            return record
+
+        logging.setLogRecordFactory(same_second)
+        setup.callback(logging.setLogRecordFactory, factory)
+        setup.enter_context(patch.object(client, "banned_phrases", ["fixture phrase"]))
+        setup.enter_context(patch.object(client, "debounce_secs", 0.001))
+        setup.enter_context(patch.object(client, "enabled_tools", {"web_search"}))
+        failing_handler = AsyncMock(side_effect=ValueError("synthetic failure"))
+        # Keep the production tool schema and real dispatcher, replace just its handler.
+        setup.enter_context(patch.object(tools.REGISTRY["web_search"], "handler", failing_handler))
+        call = {"id": "fixture", "function": {"name": "web_search", "arguments": "{}"}}
+        http = setup.enter_context(patch("discord_agent.llm.requests.post", side_effect=[
+            response("", [call]), response("fixture phrase"), response("one --- two"),
+            requests.Timeout("synthetic timeout"), requests.ConnectionError("synthetic failure"),
+            response("send this"), response("fixture phrase"), response("fixture phrase"),
+            response("chain part"), response("DONE"), response("meet at 5pm"), response("new wording"),
+        ]))
+
+        def channel(number, constructor=channel_type, bot=False):
+            ch = constructor(number)
+            client.transcripts.add(str(number), Entry(user="test", content="fixture input", is_bot=bot))
+            return ch
+
+        sent = channel(8101)
+        # Hold the actual channel lock through worker pickup. The ready timestamp
+        # precedes the wait, and multipart delivery must not move the first-send stamp.
+        start = time.monotonic()
+        await client._locks["8101"].acquire()
+        try:
+            timing = rt.ReplyTiming(start - 0.05, ready=start - 0.03)
+            pending = asyncio.create_task(client._respond_now(sent, "8101", False, timing=timing))
+            await asyncio.sleep(0)
+            assert timing.requested is not None and timing.acquired is None
+        finally:
+            client._locks["8101"].release()
+        await pending
+        assert sent.sent == ["one", "two"]
+        assert time.monotonic() - timing.sent >= 0.45
+
+        quiet = channel(8102, bot=True)
+        client._schedule_response(quiet, "8102", True, False, received=time.monotonic())
+        await client._pending["8102"]["task"]
+        assert not quiet.sent and http.call_count == 3
+        for num, constructor in ((8103, channel_type), (8104, channel_type),
+                                 (8105, failing_channel), (8106, channel_type)):
+            ch = channel(num, constructor)
+            await client._respond_now(ch, str(num), False)
+            assert not ch.sent
+        with patch.object(client, "chain_enabled", True), patch.object(client, "chain_max", 2):
+            ch = channel(8107)
+            await client._respond_now(ch, "8107", False)
+            assert ch.sent == ["chain part"]
+        with patch.object(client, "validation_enforced", True):
+            ch = channel(8108)
+            await client._respond_now(ch, "8108", False)
+            assert ch.sent == ["new wording"]
+        locked = channel(8109)
+        async with client._locks["8109"]:
+            waiting = asyncio.create_task(client._respond_now(locked, "8109", False))
+            await asyncio.sleep(0)
+            waiting.cancel()
+            try:
+                await waiting
+            except asyncio.CancelledError:
+                pass
+            else:
+                raise AssertionError("cancellation was swallowed")
+        assert http.call_count == 12
+        stream.flush()
+        lines = path.read_text(encoding="utf-8").splitlines()
+        framed = [line for line in lines if rt.parse_line(line) is not None]
+        turns = [rt.parse_line(line) for line in framed]
+        assert [t["outcome"] for t in turns] == ["sent", "quiet", "timeout", "failed", "failed", "no_send", "sent", "sent", "cancelled"]
+        assert len({t["turn"] for t in turns}) == len(turns)
+        assert len({line[:19] for line in framed}) == 1
+        assert sum("reply latency:" in line for line in lines) == 2
+        one, two = turns[:2]
+        assert one["received_to_ready_ms"] == 20 and one["ready_to_lock_request_ms"] >= 30
+        assert one["lock_wait_ms"] == rt.ms(timing.requested, timing.acquired)
+        assert one["decision_to_first_send_ms"] == rt.ms(timing.decision, timing.sent)
+        assert two["received_to_ready_ms"] is not None and two["ready_to_lock_request_ms"] is None
+        assert two["attempts"] == [] and two["lock_wait_ms"] is None
+        for t in turns[1:6]:
+            assert t["decision_to_first_send_ms"] is None
+        first, retry = one["attempts"]
+        assert [a["reason"] for a in one["attempts"]] == ["initial", "ban_retry"]
+        assert first["outcome"] == "retried" and retry["outcome"] == "sent"
+        assert first["tool"][0]["outcome"] == "failed" and first["tool"][0]["name"] == "web_search"
+        assert first["tool_union_ms"] is not None
+        assert abs(first["non_tool_ms"] + first["tool_union_ms"] - first["draft_complete_ms"]) <= 0.002
+        assert first["validation_ms"] is None and retry["validation_ms"] is not None
+        assert turns[2]["attempts"][0]["provider"][0]["outcome"] == "timeout"
+        assert turns[3]["attempts"][0]["provider"][0]["outcome"] == "failed"
+        assert turns[4]["send_errors"] == 1
+        assert turns[5]["attempts"][-1]["outcome"] == "suppressed"
+        assert turns[6]["attempts"][-1]["reason"] == "chain_decision"
+        regen = turns[7]["attempts"]
+        assert [(a["reason"], a["outcome"]) for a in regen] == [("initial", "retried"), ("validation_retry", "sent")]
+        assert all(a["validation_ms"] is not None for a in regen)
+        assert turns[8]["attempts"] == [] and turns[8]["lock_wait_ms"] is None
+        for t in turns:
+            for a in t["attempts"]:
+                tag = f" reply_turn={t['turn']} attempt={a['n']}"
+                assert sum(tag in line for line in lines) == len(a["provider"])
+        assert "fixture input" not in "".join(framed) and "fixture phrase" not in "".join(framed)
+
+    # Overlap, nesting and gaps: union = [1,5]+[7,8], never sum or envelope.
+    attempt = rt.Attempt("test", 1, "initial", start=0, end=10, completed=True)
+    attempt.tool = [rt.Span(a, (b, "ok")) for a, b in [(2, 4), (1, 3), (3, 5), (7, 8)]]
+    measured = attempt.report(0)
+    assert measured["tool_union_ms"] == measured["non_tool_ms"] == 5000
+    print("reply_timing formatter, joins, segments, retries and terminal outcomes OK")
+
+
 async def main() -> int:
     _hermetic_env()
     cfg = load_config()
@@ -226,7 +377,7 @@ async def main() -> int:
     # debounce coalescing: a burst becomes ONE reply; directed (allow_silence=False) wins
     calls = []
 
-    async def fake_respond(channel, cid, allow_silence=False, consume_budget=False):
+    async def fake_respond(channel, cid, allow_silence=False, consume_budget=False, **kwargs):
         calls.append((cid, allow_silence, consume_budget))
 
     c._respond = fake_respond
@@ -671,6 +822,9 @@ async def main() -> int:
         assert ch_f.sent == [] and _fires == [], (ch_f.sent, _fires)
         await c._send_multi(ch_f, "retry me", on_first_send=lambda: _fires.append(1))
         assert ch_f.sent == ["retry me"] and _fires == [1], (ch_f.sent, _fires)
+
+        agentmod.run = _orig_run_lat
+        await test_reply_timing(c, _LatChannel, _FlakyChannel)
     finally:
         agentmod.run = _orig_run_lat
         if _saved_fake is not None:

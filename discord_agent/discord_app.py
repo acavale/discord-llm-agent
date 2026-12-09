@@ -18,6 +18,7 @@ import discord
 
 from . import agent as agentmod
 from . import reflection as reflectmod
+from . import reply_timing as rt
 from . import tools as toolreg
 from .context import (
     Entry,
@@ -494,6 +495,7 @@ class DiscordAgent(discord.Client):
         return resolved.author.display_name, (text[:200] or None), getattr(resolved, "id", None)
 
     async def on_message(self, message: discord.Message) -> None:
+        received = time.monotonic()
         if message.author == self.user:
             return
         if message.author.bot:  # ignore all other bots/webhooks: no replies, no archive, no triggers
@@ -523,7 +525,7 @@ class DiscordAgent(discord.Client):
                                             reply_to_user=rtu, reply_to_text=rtt,
                                             msg_id=message.id, reply_to_msg_id=rmid))
             self._cancel_pending(cid)
-            await self._respond_now(message.channel, cid, allow_silence=False)
+            await self._respond_now(message.channel, cid, allow_silence=False, received=received)
             return
 
         mentioned = self.user in message.mentions
@@ -568,7 +570,7 @@ class DiscordAgent(discord.Client):
                 logger.info("ch%s direct address skipped: hourly budget spent", cid)
                 return
             self._cancel_pending(cid)
-            await self._respond_now(message.channel, cid, allow_silence=False, consume_budget=True)
+            await self._respond_now(message.channel, cid, allow_silence=False, consume_budget=True, received=received)
             return
 
         # Name-drop (typed name, no @): in a allowlisted channel only (general/game already returned above).
@@ -579,14 +581,14 @@ class DiscordAgent(discord.Client):
             if not self.budget.has_budget(cid):
                 logger.info("ch%s name-drop skipped: hourly budget spent", cid)
                 return
-            self._schedule_response(message.channel, cid, allow_silence=False, consume_budget=True)
+            self._schedule_response(message.channel, cid, allow_silence=False, consume_budget=True, received=received)
             return
 
         # Ambient autonomy: only in chime channels.
         if not chime_on:
             return
         if chime == "all":  # respond to every message (forced; the persona decides how)
-            self._schedule_response(message.channel, cid, allow_silence=False, consume_budget=False)
+            self._schedule_response(message.channel, cid, allow_silence=False, consume_budget=False, received=received)
             return
         floor = 0.75 if chime == "limited" else None
         ok, reason = self.gate.should_consider(clean, self.transcripts, cid, floor=floor)
@@ -594,10 +596,10 @@ class DiscordAgent(discord.Client):
             logger.debug("ch%s ambient skip: %s", cid, reason)
             return
         logger.info("ch%s ambient consider: %s", cid, reason)
-        self._schedule_response(message.channel, cid, allow_silence=True, consume_budget=True)
+        self._schedule_response(message.channel, cid, allow_silence=True, consume_budget=True, received=received)
 
     # ---------- the shared response path ----------
-    async def _respond(self, channel, cid: str, allow_silence: bool, consume_budget: bool = False) -> None:
+    async def _respond(self, channel, cid: str, allow_silence: bool, consume_budget: bool = False, *, timing=None) -> None:
         entries = self.transcripts.recent(cid, self.transcript_n)
         # Receipt time for the user-perceived latency metric: the trigger entry's ts is when
         # the message landed. It stays a local, passed only to this turn's own send (below),
@@ -627,7 +629,7 @@ class DiscordAgent(discord.Client):
                 system += "\n\n" + _state_block
             user_msgs = build_user_messages(entries)
             await self._emit_chain(channel, cid, system, user_msgs,
-                                   allow_silence=allow_silence, consume_budget=consume_budget)
+                                   allow_silence=allow_silence, consume_budget=consume_budget, timing=timing)
             self._maybe_reflect(cid)
             return
         system = self._system_for(cid, channel, self._present_users(cid))
@@ -639,9 +641,11 @@ class DiscordAgent(discord.Client):
         ctx = ToolContext(self.cfg, self.store, self.msgstore, self.member_memory, self.quirks,
                            channel=channel, guild=self._tool_guild(channel), llm=self.llm, vision_llm=self.vision_llm)
         async with channel.typing():
-            result = await agentmod.run(self.llm, system, user_msgs, self.enabled_tools, ctx,
-                                        allow_silence=allow_silence, max_rounds=self.max_rounds,
-                                        kind="reply")
+            result = await rt.generate(timing, "initial", agentmod.run(
+                self.llm, system, user_msgs, self.enabled_tools, ctx,
+                allow_silence=allow_silence, max_rounds=self.max_rounds,
+                kind="reply"
+            ))
             # The latency bucket is stamped from the union of tools across every attempt in
             # this turn (first try, ban retry, validation regen): a searched first attempt
             # followed by a quiet regen still spent the search time.
@@ -656,22 +660,28 @@ class DiscordAgent(discord.Client):
                     f"again from scratch WITHOUT that phrase or any variation of it, and without the same "
                     f"opening. Do not mention this instruction."
                 )
-                result = await agentmod.run(self.llm, retry_system, user_msgs, self.enabled_tools, ctx,
-                                            allow_silence=allow_silence, max_rounds=self.max_rounds,
-                                            kind="retry")
+                result = await rt.generate(timing, "ban_retry", agentmod.run(
+                    self.llm, retry_system, user_msgs, self.enabled_tools, ctx,
+                    allow_silence=allow_silence, max_rounds=self.max_rounds,
+                    kind="retry"
+                ))
                 turn_tools |= set(result.tools or ())
                 if self._violates_ban(result.text or ""):
+                    rt.suppressed(timing)
                     logger.info("ch%s retry still used a banned phrase; staying quiet", cid)
                     return
         if not result.text:
             return
         if self._too_repetitive(cid, result.text):
+            rt.suppressed(timing)
             logger.info("ch%s suppressed a near-duplicate reply (anti-loop)", cid)
             return
         if self._echoes_human(cid, result.text):
+            rt.suppressed(timing)
             logger.info("ch%s suppressed a reply that parroted a human line verbatim", cid)
             return
-        _violations = self._violations_for(result.text, entries)
+        with rt.validation(timing):
+            _violations = self._violations_for(result.text, entries)
         for _v in _violations:
             logger.info("validate: ch%s kind=%s detail=%s", cid, _v.kind, _v.detail)
         if _violations and self.validation_enforced:
@@ -681,20 +691,25 @@ class DiscordAgent(discord.Client):
             logger.info("validate-enforce: ch%s action=regen kinds=%s",
                         cid, ",".join(sorted({v.kind for v in _violations})))
             async with channel.typing():
-                result = await agentmod.run(self.llm, system + validation_note(_violations), user_msgs,
-                                            self.enabled_tools, ctx, allow_silence=allow_silence,
-                                            max_rounds=self.max_rounds, kind="regen")
+                result = await rt.generate(timing, "validation_retry", agentmod.run(
+                    self.llm, system + validation_note(_violations), user_msgs,
+                    self.enabled_tools, ctx, allow_silence=allow_silence,
+                    max_rounds=self.max_rounds, kind="regen"
+                ))
                 turn_tools |= set(result.tools or ())
             if not result.text:
                 return
             if (self._violates_ban(result.text) or self._too_repetitive(cid, result.text)
                     or self._echoes_human(cid, result.text)):
+                rt.suppressed(timing)
                 logger.info("validate-enforce: ch%s action=dropped reason=guard", cid)
                 return
-            _retry_violations = self._violations_for(result.text, entries)
+            with rt.validation(timing):
+                _retry_violations = self._violations_for(result.text, entries)
             for _v in _retry_violations:
                 logger.info("validate: ch%s kind=%s detail=%s", cid, _v.kind, _v.detail)
             if _retry_violations:
+                rt.suppressed(timing)
                 logger.info("validate-enforce: ch%s action=dropped kinds=%s",
                             cid, ",".join(sorted({v.kind for v in _retry_violations})))
                 return
@@ -708,7 +723,9 @@ class DiscordAgent(discord.Client):
                     logger.info("reply latency: ch%s receipt_to_first_send=%.1fs bucket=%s",
                                 _cid, _delta, _bucket)
 
-        clean = await self._send_multi(channel, result.text, cap=target, on_first_send=_on_first_send)
+        if timing is not None:
+            timing.decide()
+        clean = await self._send_multi(channel, result.text, cap=target, on_first_send=_on_first_send, timing=timing)
         if clean and entries and not entries[-1].is_bot:
             # Plain-lane shadow: log the router's call on the trigger that produced
             # this reply, with the tools the full lane actually used. Never acted on.
@@ -730,7 +747,7 @@ class DiscordAgent(discord.Client):
                           allow_silence: bool = False, consume_budget: bool = False,
                           force_first_tool: str | None = None, max_chain: int | None = None,
                           temperature: float | None = None,
-                          timeout: float | None = None) -> str | None:
+                          timeout: float | None = None, timing=None) -> str | None:
         """Send a response as a CHAIN of independent messages instead of one pre-split block. Each turn runs
         the agent (with its own tool calls), sends ONE message, records it, then asks decide_followup whether
         to send another, up to max_chain. After the first turn the system+messages are rebuilt from the live
@@ -751,7 +768,7 @@ class DiscordAgent(discord.Client):
                     break
                 first = sent == 0
                 async with channel.typing():
-                    result = await agentmod.run(
+                    result = await rt.generate(timing, "chain", agentmod.run(
                         self.llm, system, messages, self.enabled_tools, ctx,
                         allow_silence=(allow_silence if first else False),
                         max_rounds=self.max_rounds,
@@ -759,26 +776,31 @@ class DiscordAgent(discord.Client):
                         temperature=temperature,
                         timeout=timeout,
                         kind="chain",
-                    )
+                    ))
                 clean = _strip_control_tokens(result.text or "")
                 if not clean:
                     break  # silence on the first turn, or a follow-up came up empty -> end the chain
                 if self._too_repetitive(cid, clean):
+                    rt.suppressed(timing)
                     logger.info("ch%s chain: suppressed near-duplicate, ending chain (anti-loop)", cid)
                     break
                 if not first:  # brief human-like beat before a follow-up lands
                     await asyncio.sleep(min(1.5, 0.5 + len(clean) / 220))
-                _violations = self._violations_for(clean, self.transcripts.recent(cid, self.transcript_n))
+                with rt.validation(timing):
+                    _violations = self._violations_for(clean, self.transcripts.recent(cid, self.transcript_n))
                 for _v in _violations:
                     logger.info("validate: ch%s kind=%s detail=%s", cid, _v.kind, _v.detail)
                 if _violations and self.validation_enforced:
                     # Chain path, stage 3 v1: drop the offending message and end the chain.
                     # (Regeneration lives on the single-shot path; the chain rebuilds its
                     # context every turn, so a dropped turn is the clean equivalent here.)
+                    rt.suppressed(timing)
                     logger.info("validate-enforce: ch%s action=dropped kinds=%s",
                                 cid, ",".join(sorted({v.kind for v in _violations})))
                     break
-                await self._send(channel, clean)
+                if timing is not None:
+                    timing.decide()
+                await self._send(channel, clean, timing=timing)
                 self.transcripts.add(cid, Entry(user="agent", content=clean, is_bot=True))
                 if (getattr(channel, "guild", None) is not None
                         and self.cfg.get("archive", "enabled", default=True)
@@ -796,7 +818,8 @@ class DiscordAgent(discord.Client):
                 present = self._present_users(cid)
                 system = self._system_for(cid, channel, present or None) + _FOLLOWUP_TURN_HINT
                 messages = build_user_messages(self.transcripts.recent(cid, self.transcript_n))
-                if not await agentmod.decide_followup(self.llm, system, messages, sent, cap):
+                if not await rt.generate(timing, "chain_decision",
+                                         agentmod.decide_followup(self.llm, system, messages, sent, cap)):
                     break
         finally:
             self._chain_cancel.pop(cid, None)
@@ -1252,10 +1275,23 @@ class DiscordAgent(discord.Client):
         low = (text or "").lower()
         return any(alias in low for alias in self.name_aliases)
 
-    async def _respond_now(self, channel, cid: str, allow_silence: bool, consume_budget: bool = False) -> None:
+    async def _respond_now(self, channel, cid: str, allow_silence: bool, consume_budget: bool = False,
+                           *, received=None, timing=None) -> None:
         # Per-channel lock serializes responses in a channel so two fast triggers can't overlap.
-        async with self._locks[cid]:
-            await self._respond(channel, cid, allow_silence=allow_silence, consume_budget=consume_budget)
+        if timing is None:
+            timing = rt.ReplyTiming(received)
+        outcome = None
+        try:
+            timing.requested = time.monotonic()
+            async with self._locks[cid]:
+                timing.acquired = time.monotonic()
+                await self._respond(channel, cid, allow_silence=allow_silence,
+                                    consume_budget=consume_budget, timing=timing)
+        except BaseException as exc:
+            outcome = rt.exception_outcome(exc)
+            raise
+        finally:
+            timing.emit(outcome)
 
     async def _gate_embed_shadow(self, cid: str, entries: list) -> None:
         """Shadow embedding layer for the continuation gate: when the lexical layers
@@ -1292,32 +1328,39 @@ class DiscordAgent(discord.Client):
         if ev is not None:
             ev.set()
 
-    def _schedule_response(self, channel, cid: str, allow_silence: bool, consume_budget: bool) -> None:
+    def _schedule_response(self, channel, cid: str, allow_silence: bool, consume_budget: bool, *, received=None) -> None:
         # Debounce: coalesce a burst of fragmented messages into ONE reply after the channel goes quiet
         # for debounce_secs. Each new message cancels and restarts the wait, so it fires as soon as the
         # user pauses (not a fixed wait). A straggler that arrives after the reply already fired is just a
         # new trigger. Set debounce_seconds: 0 to disable.
         if self.debounce_secs <= 0:
-            asyncio.create_task(self._respond_now(channel, cid, allow_silence, consume_budget))
+            asyncio.create_task(self._respond_now(channel, cid, allow_silence, consume_budget,
+                                                   timing=rt.ReplyTiming(received)))
             return
         prev = self._pending.get(cid)
         if prev and not prev["task"].done():
             prev["task"].cancel()
             allow_silence = allow_silence and prev["allow_silence"]     # a directed trigger (False) wins
             consume_budget = consume_budget and prev["consume_budget"]  # directed triggers don't spend budget
-        task = asyncio.create_task(self._debounced_fire(channel, cid, allow_silence, consume_budget))
+        task = asyncio.create_task(self._debounced_fire(channel, cid, allow_silence, consume_budget, received=received))
         self._pending[cid] = {"task": task, "allow_silence": allow_silence, "consume_budget": consume_budget}
 
-    async def _debounced_fire(self, channel, cid: str, allow_silence: bool, consume_budget: bool) -> None:
+    async def _debounced_fire(self, channel, cid: str, allow_silence: bool, consume_budget: bool, *, received=None) -> None:
         try:
             await asyncio.sleep(self.debounce_secs)
         except asyncio.CancelledError:
             return
+        timing = rt.ReplyTiming(received)
         self._pending.pop(cid, None)
-        recent = self.transcripts.recent(cid, 1)
+        try:
+            recent = self.transcripts.recent(cid, 1)
+        except Exception as exc:
+            timing.emit(rt.exception_outcome(exc))
+            raise
         if recent and recent[0].is_bot:  # don't talk over itself
+            timing.emit("quiet")
             return
-        await self._respond_now(channel, cid, allow_silence, consume_budget)
+        await self._respond_now(channel, cid, allow_silence, consume_budget, timing=timing)
 
     def _post_context(self, channel, instruction: str):
         """Shared setup for a standalone channel post (schedules + inject): the cid, the system prompt scoped
@@ -1749,7 +1792,7 @@ class DiscordAgent(discord.Client):
                 logger.debug("caption failed: %s", exc)
         return descs
 
-    async def _send_multi(self, channel, text: str, cap: int = 3, on_first_send=None) -> str:
+    async def _send_multi(self, channel, text: str, cap: int = 3, on_first_send=None, *, timing=None) -> str:
         """Send a reply/post as up to `cap` messages, splitting on the --- separator so the bot can fire off
         a couple of texts in a row (conversation, injects, and scheduled posts all use this). Discord has no
         '---' rule, so a bare dash run is always our separator. Returns the cleaned joined text for the
@@ -1768,17 +1811,21 @@ class DiscordAgent(discord.Client):
             if i:  # brief human-like gap + typing before each follow-up message
                 async with channel.typing():
                     await asyncio.sleep(min(1.5, 0.5 + len(part) / 220))
-            await self._send(channel, part, on_first_send=_once if on_first_send else None)
+            await self._send(channel, part, on_first_send=_once if on_first_send else None, timing=timing)
         return "\n".join(parts)
 
-    async def _send(self, channel, text: str, on_first_send=None) -> None:
+    async def _send(self, channel, text: str, on_first_send=None, *, timing=None) -> None:
         text = _strip_control_tokens(text)
         for chunk in self._chunks(text, self.max_len):
             try:
                 await channel.send(chunk)
+                if timing is not None:
+                    timing.sent_chunk()
                 if on_first_send:
                     on_first_send()
             except discord.DiscordException as exc:
+                if timing is not None:
+                    timing.send_failed()
                 logger.error("send failed: %s", exc)
                 break
 
