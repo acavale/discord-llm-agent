@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.request
@@ -30,19 +31,104 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 FALLBACK_MODEL = "shitbot-brain-q4"
 SWITCH_NOTE = "A green smoke is readiness, not permission to switch."
 
+_STARTUP_RE = re.compile(r"startup: id=(\S+) build=(\S+) pid=(\d+)(?: created=(\S+))?")
+
 
 def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def assess_serving(stamp: dict | None, login_ts: float | None) -> tuple[str, str | None, str]:
-    """(serving build label, verified_at iso, how). The chain of evidence is
-    the deploy stamp (this head was deployed and the bot restarted) plus a
-    login line after the stamp. Anything weaker is unverified."""
-    if stamp and stamp.get("head") and login_ts and stamp.get("deployed_epoch"):
-        if login_ts >= float(stamp["deployed_epoch"]):
-            return stamp["head"], _iso(login_ts), "deploy stamp + login line after it"
-    return "running build unverified", None, "no deploy stamp with a later login line"
+def assess_serving(stamp: dict | None, startups: list | None,
+                   process: dict | None) -> dict:
+    """Split verdict on the serving build, as a dict.
+
+    last-verified: the deploy stamp NAMES the startup it verified (the
+    deploy flow observes the startup line before publishing the stamp and
+    records its id). That exact startup record must be present in the log,
+    at or after the stamp's boundary_epoch, with a build equal to the stamp
+    head; verified_at is the startup's readiness time, never the stamp time
+    (the stamp is written after the restart it certifies). A later startup
+    of the same build never inherits the stamp: the id will not match.
+
+    still-serving: the named startup is also the latest startup AND a
+    live-process probe matches its recorded pid AND the process creation
+    time the startup recorded for itself -- a Windows FileTime integer
+    compared exactly, never as a float and never inside a time window, so
+    a reused pid created a fraction of a second later does not pass. A
+    startup record without creation evidence keeps still-serving
+    unverified. Anything weaker is unverified, with the reason named."""
+    out = {"build": "unverified", "verified_at": None,
+           "verified_how": "", "serving_now": False, "serving_how": "",
+           "startup_ts": None}
+    if not stamp or not stamp.get("head"):
+        out["verified_how"] = out["serving_how"] = "no deploy stamp"
+        return out
+    if stamp.get("boundary_epoch") is None or not stamp.get("startup_id"):
+        reason = "deploy stamp predates startup binding"
+        out["verified_how"] = out["serving_how"] = reason
+        return out
+    boundary = float(stamp["boundary_epoch"])
+    records = startups or []
+    bound = next((s for s in records if s["id"] == stamp["startup_id"]), None)
+    if bound is None:
+        reason = f"stamped startup {stamp['startup_id']} not found in the log"
+        out["verified_how"] = out["serving_how"] = reason
+        return out
+    if bound["ts"] < boundary:
+        reason = "stamped startup predates the deploy boundary"
+        out["verified_how"] = out["serving_how"] = reason
+        return out
+    if bound["build"] != stamp["head"]:
+        reason = (f"startup build {bound['build']} does not match "
+                  f"deploy stamp {stamp['head']}")
+        out["verified_how"] = out["serving_how"] = reason
+        return out
+    out["build"] = stamp["head"]
+    out["verified_at"] = _iso(bound["ts"])
+    out["startup_ts"] = bound["ts"]
+    out["verified_how"] = (f"deploy stamp names startup {bound['id']}; its "
+                           "readiness record matches the stamp head")
+    current = records[-1] if records else None
+    if current is None or current["id"] != bound["id"]:
+        out["serving_how"] = (f"a later startup "
+                              f"({current['id'] if current else 'none'}) is "
+                              "not bound to a deploy stamp")
+        return out
+    if bound.get("created") is None:
+        out["serving_how"] = ("verified startup record carries no process "
+                              "creation time")
+        return out
+    if not process:
+        out["serving_how"] = "live process not probed"
+        return out
+    if int(process.get("pid", -1)) != int(bound["pid"]):
+        out["serving_how"] = "live process pid does not match the verified startup"
+        return out
+    if process.get("create_ticks") != bound["created"]:
+        out["serving_how"] = ("live process creation time does not match the "
+                              "verified startup (pid reuse)")
+        return out
+    out["serving_now"] = True
+    out["serving_how"] = f"live process {bound['pid']} matches the verified startup"
+    return out
+
+
+def _probe_process(pid: int | None) -> dict | None:
+    """Live-process fact for the still-serving check: {pid, create_ticks},
+    the creation time as a Windows FileTime integer -- the same value, from
+    the same OS source, that the bot recorded in its startup line. Windows
+    only (the generator's production home); anything else, or any failure,
+    returns None and the snapshot says the process was not probed."""
+    if not pid or sys.platform != "win32":
+        return None
+    expr = (f"(Get-Process -Id {int(pid)} -ErrorAction Stop)"
+            ".StartTime.ToUniversalTime().ToFileTimeUtc()")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", expr],
+                           capture_output=True, text=True, timeout=10)
+        return {"pid": int(pid), "create_ticks": int(r.stdout.strip())}
+    except Exception:
+        return None
 
 
 def smoke_coverage(smoke: dict | None, serving_model: str, state_block: bool) -> str:
@@ -61,7 +147,9 @@ def smoke_coverage(smoke: dict | None, serving_model: str, state_block: bool) ->
 
 
 def build_snapshot(f: dict) -> str:
-    serving, verified_at, how = assess_serving(f.get("stamp"), f.get("login_epoch"))
+    a = assess_serving(f.get("stamp"), f.get("startups"), f.get("process"))
+    serving, verified_at = a["build"], a["verified_at"]
+    since = _iso(a["startup_ts"]) if a["startup_ts"] else f.get("login_iso")
     lines = [
         "# Transfer-state snapshot",
         "",
@@ -69,8 +157,9 @@ def build_snapshot(f: dict) -> str:
         f"serving_verified_at: {verified_at or 'unverified'}",
         "",
         "## Serving",
-        f"- running build: {serving} (verified: {how})",
-        f"- serving since: {f.get('login_iso') or 'unknown'}",
+        f"- last verified build: {serving} (verified: {a['verified_how']})",
+        f"- still serving: {'yes' if a['serving_now'] else 'unverified'} ({a['serving_how']})",
+        f"- serving since: {since or 'unknown'}",
         f"- model: {f.get('serving_model') or 'unknown'}"
         + (f" (digest {f['serving_digest'][:12]}…)" if f.get("serving_digest") else ""),
         f"- state_block: {'on' if f.get('state_block') else 'off'}",
@@ -79,9 +168,9 @@ def build_snapshot(f: dict) -> str:
         "## Checkout",
         f"- checkout HEAD: {f.get('checkout_head') or 'unknown'}",
     ]
-    if f.get("checkout_head") and serving not in ("running build unverified", f["checkout_head"]):
-        lines.append("- note: checkout and serving differ -- the bot was not "
-                       "restarted onto the checkout build")
+    if f.get("checkout_head") and serving not in ("unverified", f["checkout_head"]):
+        lines.append("- note: checkout and last verified build differ -- the "
+                       "bot was not restarted onto the checkout build")
     smoke = f.get("smoke")
     lines += [
         "",
@@ -151,15 +240,31 @@ def collect_facts(data_dir: Path, repo_dir: Path) -> dict:
         head = None
 
     login_epoch = None
+    startups = []
     log_path = Path(os.environ.get("SHITBOT_LOG", r"S:\shitbot-logs\shitbot.log"))
     if log_path.exists():
-        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-400:]:
+        # Startups are rare (one per process), so the scan window is much
+        # wider than a login scan needs: the current startup must be in it.
+        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-5000:]:
+            try:
+                line_ts = datetime.strptime(
+                    line.split(",", 1)[0], "%Y-%m-%d %H:%M:%S").astimezone().timestamp()
+            except Exception:
+                continue
             if "Logged in as" in line:
-                try:
-                    login_epoch = datetime.strptime(
-                        line.split(",", 1)[0], "%Y-%m-%d %H:%M:%S").astimezone().timestamp()
-                except Exception:
-                    pass
+                login_epoch = line_ts
+            m = _STARTUP_RE.search(line)
+            if m:
+                created = None
+                if m.group(4):
+                    try:
+                        created = int(m.group(4))
+                    except ValueError:
+                        created = None
+                startups.append({"ts": line_ts, "id": m.group(1),
+                                 "build": m.group(2), "pid": int(m.group(3)),
+                                 "created": created})
+    process = _probe_process(startups[-1]["pid"]) if startups else None
 
     digests = {}
     for route in ("/api/ps", "/api/tags"):
@@ -185,6 +290,8 @@ def collect_facts(data_dir: Path, repo_dir: Path) -> dict:
         "stamp": stamp,
         "login_epoch": login_epoch,
         "login_iso": _iso(login_epoch) if login_epoch else None,
+        "startups": startups,
+        "process": process,
         "checkout_head": head,
         "serving_model": serving_model,
         "serving_digest": digests.get(serving_model),

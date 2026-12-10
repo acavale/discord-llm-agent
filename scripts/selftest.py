@@ -2437,20 +2437,68 @@ async def main() -> int:
     assert _pe("same time tomorrow then", _tgt) == (False, "time")
     print("lane_router OK")
 
-    # snapshot (transfer state, settled 2026-12-07): serving is evidenced by
-    # the deploy stamp plus a login line after it, never by the checkout. The
-    # checkout-ahead case must show both values without conflating them.
+    # snapshot (transfer state, settled 2026-12-07; chain fixed 2026-12-10):
+    # serving is evidenced by a deploy stamp bound to one specific startup,
+    # never by the checkout or a bare login line. The checkout-ahead case must
+    # show both values without conflating them.
     import importlib.util as _ilu
     _spec = _ilu.spec_from_file_location("snapshot_mod",
                                          os.path.join(os.path.dirname(__file__), "snapshot.py"))
     _snap = _ilu.module_from_spec(_spec)
     _spec.loader.exec_module(_snap)
-    _stamp = {"head": "aaa111", "deployed_epoch": 1000.0}
-    assert _snap.assess_serving(_stamp, 2000.0)[0] == "aaa111"
-    assert _snap.assess_serving(_stamp, 500.0)[0] == "running build unverified"
-    assert _snap.assess_serving(None, 2000.0)[0] == "running build unverified"
+    _stamp = {"head": "aaa111", "deployed_epoch": 1000.0,
+              "boundary_epoch": 900.0, "startup_id": "s1"}
+    _t0 = 133_950_000_000_000_000  # a FileTime-scale creation tick count
+    _s1 = {"ts": 950.0, "id": "s1", "build": "aaa111", "pid": 4242,
+           "created": _t0}
+    _proc = {"pid": 4242, "create_ticks": _t0}
+    # (a) readiness BEFORE the stamp was published passes for the named
+    # startup: the stamp is written after the restart it certifies, so its
+    # deployed_epoch (1000) postdates the startup's readiness (950).
+    _a = _snap.assess_serving(_stamp, [_s1], _proc)
+    assert _a["build"] == "aaa111" and _a["verified_at"] == _snap._iso(950.0)
+    assert _a["serving_now"]
+    # (b) a later unbound startup never inherits the verified SHA: the
+    # last-verified claim stands, still-serving drops to unverified.
+    _s2 = {"ts": 3000.0, "id": "s2", "build": "aaa111", "pid": 5555}
+    _a = _snap.assess_serving(_stamp, [_s1, _s2], {"pid": 5555, "create_ticks": _t0})
+    assert _a["build"] == "aaa111" and not _a["serving_now"]
+    assert "not bound" in _a["serving_how"]
+    # (b2) the named startup absent from the log: a later startup of the
+    # SAME build, after stamp publication, does not inherit the stamp.
+    _a = _snap.assess_serving(_stamp, [_s2], {"pid": 5555, "create_ticks": _t0})
+    assert _a["build"] == "unverified" and "not found" in _a["verified_how"]
+    # (c) a stamp that names no startup cannot bind anything.
+    _a = _snap.assess_serving({"head": "aaa111", "deployed_epoch": 1000.0}, [_s1], _proc)
+    assert _a["build"] == "unverified" and "predates" in _a["verified_how"]
+    # (d) no live-process probe: still-serving unverified, reason named.
+    _a = _snap.assess_serving(_stamp, [_s1], None)
+    assert _a["build"] == "aaa111" and not _a["serving_now"]
+    assert "not probed" in _a["serving_how"]
+    # (e) pid reuse is an exact identity mismatch: the startup recorded its
+    # own creation ticks, so a live process with the same pid created half
+    # a second later -- the same wall-clock second, which any floored or
+    # windowed comparison would pass -- is not that process. Same for one
+    # created a fraction earlier.
+    _a = _snap.assess_serving(_stamp, [_s1], {"pid": 4242, "create_ticks": _t0 + 5_000_000})
+    assert not _a["serving_now"] and "pid reuse" in _a["serving_how"]
+    _a = _snap.assess_serving(_stamp, [_s1], {"pid": 4242, "create_ticks": _t0 - 3_000_000})
+    assert not _a["serving_now"] and "pid reuse" in _a["serving_how"]
+    # (f) a startup record with no creation evidence: last-verified stands,
+    # still-serving stays unverified.
+    _s0 = {"ts": 950.0, "id": "s1", "build": "aaa111", "pid": 4242,
+           "created": None}
+    _a = _snap.assess_serving(_stamp, [_s0], _proc)
+    assert _a["build"] == "aaa111" and not _a["serving_now"]
+    assert "no process creation time" in _a["serving_how"]
+    # build mismatch on the named startup, and no stamp at all, both fail.
+    _a = _snap.assess_serving(_stamp, [{"ts": 950.0, "id": "s1", "build": "zzz999", "pid": 1}], _proc)
+    assert _a["build"] == "unverified" and "does not match" in _a["verified_how"]
+    assert _snap.assess_serving(None, [_s1], _proc)["build"] == "unverified"
+    assert _snap.assess_serving(_stamp, [], _proc)["build"] == "unverified"
     _facts = {"generated_at": "2026-12-07T00:00:00Z", "stamp": _stamp,
               "login_epoch": 2000.0, "login_iso": "2026-12-07T00:33:20Z",
+              "startups": [_s1], "process": _proc,
               "checkout_head": "bbb222", "serving_model": "shitbot-brain-qwen4",
               "serving_digest": "a" * 64, "fallback_digest": "b" * 64,
               "state_block": True, "enforce_validation": False,
@@ -2460,8 +2508,9 @@ async def main() -> int:
               "tasks": [{"owner": "muse", "next": "build the thing", "link": "board"}],
               "notes": "the current bet"}
     _text = _snap.build_snapshot(_facts)
-    assert "running build: aaa111" in _text and "checkout HEAD: bbb222" in _text
-    assert "checkout and serving differ" in _text
+    assert "last verified build: aaa111" in _text and "checkout HEAD: bbb222" in _text
+    assert "still serving: yes" in _text
+    assert "checkout and last verified build differ" in _text
     assert "does not cover the serving model" in _text
     assert "the current bet" in _text
     _facts["smoke"] = {"ts": "t", "label": "production", "model": "shitbot-brain-qwen4",

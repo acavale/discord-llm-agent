@@ -9,11 +9,16 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import random
 import re
+import subprocess
+import sys
 import time
+import uuid
 from collections import defaultdict
 from datetime import datetime
+from pathlib import Path
 
 import discord
 
@@ -252,6 +257,14 @@ class DiscordAgent(discord.Client):
         super().__init__(**kwargs)
         self.cfg = cfg
         self.store = store
+        # Startup identity for the transfer-state snapshot: one id per process,
+        # the checkout build resolved once here, emitted once at readiness so
+        # the snapshot can bind a deploy stamp to this exact startup instead of
+        # trusting a bare login line (which names a Discord identity, not a build).
+        self._startup_id = uuid.uuid4().hex[:12]
+        self._startup_build = self._resolve_build()
+        self._startup_created = self._resolve_created()
+        self._startup_emitted = False
         self.prefix = cfg.get("bot", "command_prefix", default="!")
         self.creator_id = str(cfg.get("bot", "creator_user_id", default=""))
         self.guild_id = str(cfg.get("bot", "guild_id", default=""))
@@ -368,6 +381,49 @@ class DiscordAgent(discord.Client):
         )
         self._scheduler_task: asyncio.Task | None = None
 
+    @staticmethod
+    def _resolve_build() -> str:
+        try:
+            out = subprocess.run(
+                ["git", "-C", str(Path(__file__).resolve().parent.parent),
+                 "rev-parse", "HEAD"],
+                capture_output=True, text=True, timeout=5)
+            return out.stdout.strip() or "unknown"
+        except Exception:  # noqa: BLE001
+            return "unknown"
+
+    @staticmethod
+    def _resolve_created() -> int | None:
+        # This process's OS creation time as a Windows FileTime integer
+        # (100ns ticks), read from the same source the snapshot's live probe
+        # reads (Get-Process StartTime), so the two compare exactly -- two
+        # creations inside one second still differ. The value stays an
+        # integer end to end: at this magnitude a float cannot hold it
+        # exactly. Windows only; elsewhere the startup record carries no
+        # creation evidence and the snapshot keeps still-serving unverified
+        # rather than guessing from a time window.
+        if sys.platform != "win32":
+            return None
+        expr = (f"(Get-Process -Id {os.getpid()} -ErrorAction Stop)"
+                ".StartTime.ToUniversalTime().ToFileTimeUtc()")
+        try:
+            out = subprocess.run(["powershell", "-NoProfile", "-Command", expr],
+                                 capture_output=True, text=True, timeout=5)
+            return int(out.stdout.strip())
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _emit_startup_line(self) -> None:
+        # Exactly once per process: on_ready can refire on reconnect, and the
+        # snapshot binds a deploy to the FIRST readiness of a startup id.
+        if self._startup_emitted:
+            return
+        self._startup_emitted = True
+        created = (str(self._startup_created)
+                   if self._startup_created is not None else "unknown")
+        logger.info("startup: id=%s build=%s pid=%s created=%s",
+                    self._startup_id, self._startup_build, os.getpid(), created)
+
     # ---------- lifecycle ----------
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (%s)", self.user, self.user.id if self.user else "?")
@@ -379,6 +435,8 @@ class DiscordAgent(discord.Client):
         logger.info("LLM provider: %s (model %s)", self.llm_provider, self.llm.model)
         if self.llm_provider == "ollama":
             asyncio.create_task(self._warmup_llm())
+        else:
+            self._emit_startup_line()
 
     async def _warmup_llm(self) -> None:
         """Fire one tiny completion so Ollama loads the model into memory before the first real message;
@@ -388,6 +446,8 @@ class DiscordAgent(discord.Client):
             logger.info("llm warm-up done: %s resident", self.llm.model)
         except Exception:  # noqa: BLE001
             logger.exception("llm warm-up failed (model will load on first message instead)")
+        # Readiness either way: a failed warm-up still leaves a serving bot.
+        self._emit_startup_line()
 
     async def on_presence_update(self, before, after) -> None:
         await self._refresh_presence()
