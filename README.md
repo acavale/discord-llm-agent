@@ -8,6 +8,14 @@ captioning.
 This is a public copy of a private bot I run for a group of friends. The persona, server, channel IDs,
 and member data are placeholders.
 
+Serving state is not in this repo: what is running, and when it was last verified, lives in the
+transfer-state snapshot generated on the production host by `scripts/snapshot.py`; without host
+access, serving state is unverified, and a checkout hash never proves what is serving. Decisions,
+owners, and next actions live on the project's private board, not here. Exact locators for the
+snapshot and the board are kept in the private onboarding material held by the project operator:
+ask the operator for access. This README explains both dependencies; it does not resolve either
+destination.
+
 ## How it works
 
 ```
