@@ -10,7 +10,10 @@ serving build.
 Home (settled 2026-12-07): the canonical copy lives in the data dir
 (S:\\shitbot-data\\snapshot.md), outside the repo. The write is atomic, and
 `generated_at` (when this file was made) is kept separate from
-`serving_verified_at` (when the serving state was last evidenced).
+`serving_verified_at` (when the recorded startup was verified) and from
+`serving_checked_at` (when the live-process probe completed; a skipped
+probe says not checked and carries no timestamp). The serving claim
+self-dates inline, so a reader never has to infer its age from the header.
 
 Usage: python scripts/snapshot.py [--data-dir DIR] [--repo-dir DIR]
 """
@@ -22,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,10 +60,24 @@ def assess_serving(stamp: dict | None, startups: list | None,
     compared exactly, never as a float and never inside a time window, so
     a reused pid created a fraction of a second later does not pass. A
     startup record without creation evidence keeps still-serving
-    unverified. Anything weaker is unverified, with the reason named."""
+    unverified. Anything weaker is unverified, with the reason named.
+
+    serving_checked_at is when the live-process probe completed, taken from
+    the process record the probe returned -- never generated_at, even when
+    the two coincide, and not a precise timestamp of the OS read itself. It
+    is set whenever a probe actually ran, whichever branch decides the
+    verdict, so both the match and the unverified claim self-date. No
+    process record means the probe was skipped: serving_checked stays False
+    and no timestamp is invented for it."""
     out = {"build": "unverified", "verified_at": None,
            "verified_how": "", "serving_now": False, "serving_how": "",
-           "startup_ts": None}
+           "startup_ts": None, "serving_checked": False,
+           "serving_checked_at": None}
+    if process:
+        out["serving_checked"] = True
+        checked_at = process.get("checked_at")
+        if isinstance(checked_at, (int, float)):
+            out["serving_checked_at"] = _iso(float(checked_at))
     if not stamp or not stamp.get("head"):
         out["verified_how"] = out["serving_how"] = "no deploy stamp"
         return out
@@ -101,6 +119,9 @@ def assess_serving(stamp: dict | None, startups: list | None,
     if not process:
         out["serving_how"] = "live process not probed"
         return out
+    if process.get("error") or process.get("create_ticks") is None:
+        out["serving_how"] = "live process probe failed"
+        return out
     if int(process.get("pid", -1)) != int(bound["pid"]):
         out["serving_how"] = "live process pid does not match the verified startup"
         return out
@@ -114,11 +135,17 @@ def assess_serving(stamp: dict | None, startups: list | None,
 
 
 def _probe_process(pid: int | None) -> dict | None:
-    """Live-process fact for the still-serving check: {pid, create_ticks},
-    the creation time as a Windows FileTime integer -- the same value, from
-    the same OS source, that the bot recorded in its startup line. Windows
-    only (the generator's production home); anything else, or any failure,
-    returns None and the snapshot says the process was not probed."""
+    """Live-process fact for the still-serving check: {pid, create_ticks,
+    checked_at}, the creation time as a Windows FileTime integer -- the same
+    value, from the same OS source, that the bot recorded in its startup
+    line, and checked_at the epoch instant the probe completed (not a
+    precise timestamp of the OS read). Windows only (the generator's
+    production home): no pid or another platform means the probe is skipped
+    and returns None, so the snapshot says not checked with no timestamp. A
+    probe that ran and failed returns an error record carrying its
+    checked_at -- ran-and-failed is not skipped. A nonzero PowerShell exit
+    is a failure even when stdout happens to parse: the exit is rejected
+    before stdout is read, never after."""
     if not pid or sys.platform != "win32":
         return None
     expr = (f"(Get-Process -Id {int(pid)} -ErrorAction Stop)"
@@ -126,9 +153,13 @@ def _probe_process(pid: int | None) -> dict | None:
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-Command", expr],
                            capture_output=True, text=True, timeout=10)
-        return {"pid": int(pid), "create_ticks": int(r.stdout.strip())}
+        if r.returncode != 0:
+            raise RuntimeError(f"process probe exited {r.returncode}")
+        return {"pid": int(pid), "create_ticks": int(r.stdout.strip()),
+                "checked_at": time.time()}
     except Exception:
-        return None
+        return {"pid": int(pid), "create_ticks": None,
+                "checked_at": time.time(), "error": True}
 
 
 def smoke_coverage(smoke: dict | None, serving_model: str, state_block: bool) -> str:
@@ -150,15 +181,34 @@ def build_snapshot(f: dict) -> str:
     a = assess_serving(f.get("stamp"), f.get("startups"), f.get("process"))
     serving, verified_at = a["build"], a["verified_at"]
     since = _iso(a["startup_ts"]) if a["startup_ts"] else f.get("login_iso")
+    checked_at = a["serving_checked_at"]
+    if a["serving_now"]:
+        serving_line = ("- Recorded startup matched the running process"
+                        + (f" (process probe completed at {checked_at}; "
+                           if checked_at
+                           else " (probe completion time not recorded; ")
+                        + f"{a['serving_how']})")
+    elif checked_at:
+        serving_line = (f"- Current serving unverified: {a['serving_how']}"
+                        f" (process probe completed at {checked_at})")
+    elif a["serving_checked"]:
+        serving_line = (f"- Current serving unverified: {a['serving_how']}"
+                        " (probe completion time not recorded)")
+    else:
+        serving_line = (f"- Current serving unverified: {a['serving_how']}"
+                        " (not checked)")
     lines = [
         "# Transfer-state snapshot",
         "",
         f"generated_at: {f['generated_at']}",
         f"serving_verified_at: {verified_at or 'unverified'}",
+        "serving_checked_at: "
+        + (checked_at or ("not recorded" if a["serving_checked"]
+                          else "not checked")),
         "",
         "## Serving",
         f"- last verified build: {serving} (verified: {a['verified_how']})",
-        f"- still serving: {'yes' if a['serving_now'] else 'unverified'} ({a['serving_how']})",
+        serving_line,
         f"- serving since: {since or 'unknown'}",
         f"- model: {f.get('serving_model') or 'unknown'}"
         + (f" (digest {f['serving_digest'][:12]}…)" if f.get("serving_digest") else ""),

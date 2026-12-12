@@ -2451,13 +2451,17 @@ async def main() -> int:
     _t0 = 133_950_000_000_000_000  # a FileTime-scale creation tick count
     _s1 = {"ts": 950.0, "id": "s1", "build": "aaa111", "pid": 4242,
            "created": _t0}
-    _proc = {"pid": 4242, "create_ticks": _t0}
+    _checked = 1_234_567_890.0  # the probe's own instant, distinct from all others
+    _proc = {"pid": 4242, "create_ticks": _t0, "checked_at": _checked}
     # (a) readiness BEFORE the stamp was published passes for the named
     # startup: the stamp is written after the restart it certifies, so its
     # deployed_epoch (1000) postdates the startup's readiness (950).
     _a = _snap.assess_serving(_stamp, [_s1], _proc)
     assert _a["build"] == "aaa111" and _a["verified_at"] == _snap._iso(950.0)
     assert _a["serving_now"]
+    # the serving claim carries the probe's own instant, named separately
+    # from generated_at and from the historical readiness time.
+    assert _a["serving_checked"] and _a["serving_checked_at"] == _snap._iso(_checked)
     # (b) a later unbound startup never inherits the verified SHA: the
     # last-verified claim stands, still-serving drops to unverified.
     _s2 = {"ts": 3000.0, "id": "s2", "build": "aaa111", "pid": 5555}
@@ -2471,17 +2475,75 @@ async def main() -> int:
     # (c) a stamp that names no startup cannot bind anything.
     _a = _snap.assess_serving({"head": "aaa111", "deployed_epoch": 1000.0}, [_s1], _proc)
     assert _a["build"] == "unverified" and "predates" in _a["verified_how"]
-    # (d) no live-process probe: still-serving unverified, reason named.
+    # (d) no live-process probe: still-serving unverified, reason named,
+    # and the skipped probe carries no invented timestamp.
     _a = _snap.assess_serving(_stamp, [_s1], None)
     assert _a["build"] == "aaa111" and not _a["serving_now"]
     assert "not probed" in _a["serving_how"]
+    assert not _a["serving_checked"] and _a["serving_checked_at"] is None
+    # (d2) a probe that ran and failed is not a skipped probe: unverified
+    # with its reason, and its actual check time stands.
+    _a = _snap.assess_serving(_stamp, [_s1],
+                              {"pid": 4242, "create_ticks": None,
+                               "checked_at": _checked, "error": True})
+    assert not _a["serving_now"] and "probe failed" in _a["serving_how"]
+    assert _a["serving_checked"] and _a["serving_checked_at"] == _snap._iso(_checked)
+    # (d3) through the probe producer itself, not a hand-built record: a
+    # nonzero PowerShell exit is rejected before stdout is parsed, so
+    # numeric stdout equal to the bound creation ticks still yields a
+    # timestamped failure and never a match. Malformed stdout and a timeout
+    # are the same failure shape; a valid zero exit matches; skipped
+    # (no pid, or not Windows) returns None with no record at all.
+    import subprocess as _sp
+    import types as _types
+    _saved = (sys.platform, _snap.subprocess.run, _snap.time)
+    try:
+        _snap.time = _types.SimpleNamespace(time=lambda: _checked)
+        sys.platform = "linux"
+        assert _snap._probe_process(4242) is None
+        sys.platform = "win32"
+        assert _snap._probe_process(None) is None
+        assert _snap._probe_process(0) is None
+
+        def _result(returncode, stdout):
+            return lambda *a, **k: _sp.CompletedProcess(
+                a[0] if a else [], returncode, stdout=stdout, stderr="")
+
+        _snap.subprocess.run = _result(0, f"{_t0}\n")
+        _p = _snap._probe_process(4242)
+        assert _p == {"pid": 4242, "create_ticks": _t0,
+                      "checked_at": _checked}
+        assert _snap.assess_serving(_stamp, [_s1], _p)["serving_now"]
+        _snap.subprocess.run = _result(1, f"{_t0}\n")
+        _p = _snap._probe_process(4242)
+        assert _p["error"] and _p["create_ticks"] is None
+        assert _p["checked_at"] == _checked
+        _a = _snap.assess_serving(_stamp, [_s1], _p)
+        assert not _a["serving_now"] and "probe failed" in _a["serving_how"]
+        assert _a["serving_checked_at"] == _snap._iso(_checked)
+        _snap.subprocess.run = _result(0, "not-a-number\n")
+        _p = _snap._probe_process(4242)
+        assert _p["error"] and _p["create_ticks"] is None
+        assert _p["checked_at"] == _checked
+
+        def _timeout(*a, **k):
+            raise _sp.TimeoutExpired(cmd="powershell", timeout=10)
+
+        _snap.subprocess.run = _timeout
+        _p = _snap._probe_process(4242)
+        assert _p["error"] and _p["create_ticks"] is None
+        assert _p["checked_at"] == _checked
+    finally:
+        sys.platform, _snap.subprocess.run, _snap.time = _saved
     # (e) pid reuse is an exact identity mismatch: the startup recorded its
     # own creation ticks, so a live process with the same pid created half
     # a second later -- the same wall-clock second, which any floored or
     # windowed comparison would pass -- is not that process. Same for one
     # created a fraction earlier.
-    _a = _snap.assess_serving(_stamp, [_s1], {"pid": 4242, "create_ticks": _t0 + 5_000_000})
+    _a = _snap.assess_serving(_stamp, [_s1], {"pid": 4242, "create_ticks": _t0 + 5_000_000, "checked_at": _checked})
     assert not _a["serving_now"] and "pid reuse" in _a["serving_how"]
+    # a probe that ran but found no match keeps its actual check time.
+    assert _a["serving_checked_at"] == _snap._iso(_checked)
     _a = _snap.assess_serving(_stamp, [_s1], {"pid": 4242, "create_ticks": _t0 - 3_000_000})
     assert not _a["serving_now"] and "pid reuse" in _a["serving_how"]
     # (f) a startup record with no creation evidence: last-verified stands,
@@ -2509,7 +2571,50 @@ async def main() -> int:
               "notes": "the current bet"}
     _text = _snap.build_snapshot(_facts)
     assert "last verified build: aaa111" in _text and "checkout HEAD: bbb222" in _text
-    assert "still serving: yes" in _text
+    # the match claim self-dates with the probe instant inline; the bare
+    # present-tense yes is gone, and serving_checked_at is its own field,
+    # distinct from generated_at.
+    assert (f"Recorded startup matched the running process "
+            f"(process probe completed at {_snap._iso(_checked)};") in _text
+    assert "still serving: yes" not in _text
+    assert f"serving_checked_at: {_snap._iso(_checked)}" in _text
+    # regeneration alone leaves the historical readiness time unchanged:
+    # a later generated_at and a later probe move only their own fields.
+    _regen = dict(_facts, generated_at="2026-12-08T00:00:00Z",
+                  process=dict(_proc, checked_at=_checked + 86_400.0))
+    _regen_text = _snap.build_snapshot(_regen)
+    assert f"serving_verified_at: {_snap._iso(950.0)}" in _text
+    assert f"serving_verified_at: {_snap._iso(950.0)}" in _regen_text
+    assert f"serving_checked_at: {_snap._iso(_checked + 86_400.0)}" in _regen_text
+    # no-match branch self-dates too: reason plus the actual check time.
+    _nomatch = dict(_facts, process={"pid": 4242,
+                                     "create_ticks": _t0 + 5_000_000,
+                                     "checked_at": _checked})
+    _nomatch_text = _snap.build_snapshot(_nomatch)
+    assert "Current serving unverified:" in _nomatch_text
+    assert "pid reuse" in _nomatch_text
+    assert f"(process probe completed at {_snap._iso(_checked)})" in _nomatch_text
+    # a separate stamp/readiness failure still propagates the real probe
+    # completion time, worded so it does not imply the probe verified the
+    # stamped startup.
+    _nostamp_text = _snap.build_snapshot(dict(_facts, stamp=None))
+    assert "no deploy stamp" in _nostamp_text
+    assert f"(process probe completed at {_snap._iso(_checked)})" in _nostamp_text
+    assert f"serving_checked_at: {_snap._iso(_checked)}" in _nostamp_text
+    # failed probe renders as a timestamped failure, never as a match.
+    _failed_text = _snap.build_snapshot(dict(
+        _facts, process={"pid": 4242, "create_ticks": None,
+                         "checked_at": _checked, "error": True}))
+    assert "live process probe failed" in _failed_text
+    assert f"(process probe completed at {_snap._iso(_checked)})" in _failed_text
+    assert "matched the running process" not in _failed_text
+    # skipped probe: says not checked, and no timestamp is invented for it
+    # -- neither the probe instant nor generated_at stands in.
+    _skipped_text = _snap.build_snapshot(dict(_facts, process=None))
+    assert "Current serving unverified:" in _skipped_text
+    assert "(not checked)" in _skipped_text
+    assert "serving_checked_at: not checked" in _skipped_text
+    assert _snap._iso(_checked) not in _skipped_text
     assert "checkout and last verified build differ" in _text
     assert "does not cover the serving model" in _text
     assert "the current bet" in _text
